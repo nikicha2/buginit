@@ -3,7 +3,11 @@ use std::path::PathBuf;
 #[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
-    Parse { path: PathBuf, message: String },
+    Parse {
+        path: PathBuf,
+        message: String,
+    },
+    #[allow(dead_code)]
     Validation(String),
 }
 

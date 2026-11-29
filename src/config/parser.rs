@@ -1,1 +1,632 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::config::{
+    ConfigError, ExecutionConfig, RestartPolicy, ServiceConfig, ServiceType, StartupConfig,
+    SupervisionConfig,
+};
+
+/// Parse the contents of one service unit file.
+pub(crate) fn parse_service_config(
+    path: &Path,
+    contents: &str,
+) -> Result<ServiceConfig, ConfigError> {
+    let name = derive_service_name(path)?;
+
+    let mut seen_service_section = false;
+    let mut current_section: Option<&str> = None;
+
+    let mut requires = Vec::new();
+    let mut wants = Vec::new();
+    let mut after = Vec::new();
+    let mut before = Vec::new();
+    let mut on_failure = Vec::new();
+
+    let mut service_type = ServiceType::Simple;
+    let mut service_type_set = false;
+    let mut restart = None;
+    let mut restart_set = false;
+    let mut restart_delay = None;
+    let mut restart_delay_set = false;
+    let mut restart_limit = None;
+    let mut restart_limit_set = false;
+
+    let mut program: Option<String> = None;
+    let mut args = Vec::new();
+    let mut exec_start_set = false;
+    let mut working_directory = None;
+    let mut working_directory_set = false;
+    let mut environment = Vec::new();
+    let mut environment_file = Vec::new();
+
+    for (line_index, original_line) in contents.lines().enumerate() {
+        let line_number = line_index + 1;
+        let line = original_line.trim();
+
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+
+        if line.starts_with('[') {
+            if !line.ends_with(']')
+                || line.matches('[').count() != 1
+                || line.matches(']').count() != 1
+            {
+                return parse_error(
+                    path,
+                    line_number,
+                    format!("malformed section header '{line}'"),
+                );
+            }
+            let section = line[1..line.len() - 1].trim();
+            match section {
+                "Unit" | "Service" => {}
+                _ => {
+                    return parse_error(
+                        path,
+                        line_number,
+                        format!("unsupported section '[{section}]'"),
+                    );
+                }
+            }
+            if section == "Service" {
+                seen_service_section = true;
+            }
+            current_section = Some(section);
+            continue;
+        }
+
+        let section = match current_section {
+            Some(section) => section,
+            None => {
+                return parse_error(
+                    path,
+                    line_number,
+                    "attribute found before a [Unit] or [Service] section",
+                );
+            }
+        };
+
+        let (key, value) = match original_line.split_once('=') {
+            Some(parts) => parts,
+            None => {
+                return parse_error(
+                    path,
+                    line_number,
+                    format!("malformed key-value declaration '{line}' (expected KEY=value)"),
+                );
+            }
+        };
+        let key = key.trim();
+        let value = value.trim();
+
+        if key.is_empty() {
+            return parse_error(
+                path,
+                line_number,
+                format!("malformed key-value declaration '{line}' (empty attribute name)"),
+            );
+        }
+
+        match (section, key) {
+            ("Unit", "Requires") => extend_names(&mut requires, value, path, line_number, key)?,
+            ("Unit", "Wants") => extend_names(&mut wants, value, path, line_number, key)?,
+            ("Unit", "After") => extend_names(&mut after, value, path, line_number, key)?,
+            ("Unit", "Before") => extend_names(&mut before, value, path, line_number, key)?,
+            ("Unit", "OnFailure") => extend_names(&mut on_failure, value, path, line_number, key)?,
+            ("Service", "Type") => {
+                if service_type_set {
+                    return parse_error(path, line_number, "duplicate attribute [Service] Type");
+                }
+                service_type_set = true;
+                service_type = match value.to_ascii_lowercase().as_str() {
+                    "simple" => ServiceType::Simple,
+                    "notify" => ServiceType::Notify,
+                    invalid => {
+                        return parse_error(
+                            path,
+                            line_number,
+                            format!(
+                                "invalid value '{invalid}' for [Service] Type (expected simple or notify)"
+                            ),
+                        );
+                    }
+                };
+            }
+            ("Service", "ExecStart") => {
+                if exec_start_set {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "duplicate attribute [Service] ExecStart",
+                    );
+                }
+                exec_start_set = true;
+                let tokens = shell_split(value).map_err(|message| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: format!("line {line_number}: invalid [Service] ExecStart: {message}"),
+                })?;
+                if tokens.is_empty() || tokens[0].is_empty() {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "invalid [Service] ExecStart: executable declaration is empty",
+                    );
+                }
+                if tokens[0].contains('\0') {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "invalid [Service] ExecStart: executable contains a NUL character",
+                    );
+                }
+                program = Some(tokens[0].clone());
+                args = tokens.into_iter().skip(1).collect();
+            }
+            ("Service", "WorkingDirectory") => {
+                if working_directory_set {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "duplicate attribute [Service] WorkingDirectory",
+                    );
+                }
+                working_directory_set = true;
+                working_directory = Some(parse_path(value, path, line_number, key)?);
+            }
+            ("Service", "Environment") => {
+                if value.is_empty() {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "invalid value '' for [Service] Environment (expected NAME=value)",
+                    );
+                }
+                environment.push(value.to_string());
+            }
+            ("Service", "EnvironmentFile") => {
+                if value.is_empty() {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "invalid value '' for [Service] EnvironmentFile",
+                    );
+                }
+                for item in value.split_whitespace() {
+                    environment_file.push(parse_path(item, path, line_number, key)?);
+                }
+            }
+            ("Service", "Restart") => {
+                if restart_set {
+                    return parse_error(path, line_number, "duplicate attribute [Service] Restart");
+                }
+                restart_set = true;
+                restart = Some(match value.to_ascii_lowercase().as_str() {
+                    "always" => RestartPolicy::Always,
+                    "on-failure" => RestartPolicy::OnFailure,
+                    invalid => {
+                        return parse_error(
+                            path,
+                            line_number,
+                            format!(
+                                "invalid value '{invalid}' for [Service] Restart (expected always or on-failure)"
+                            ),
+                        );
+                    }
+                });
+            }
+            ("Service", "RestartSec") => {
+                if restart_delay_set {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "duplicate attribute [Service] RestartSec",
+                    );
+                }
+                restart_delay_set = true;
+                restart_delay = Some(parse_duration(value).map_err(|reason| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "line {line_number}: invalid value '{value}' for [Service] RestartSec: {reason}"
+                    ),
+                })?);
+            }
+            ("Service", "RestartLimit") => {
+                if restart_limit_set {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "duplicate attribute [Service] RestartLimit",
+                    );
+                }
+                restart_limit_set = true;
+                let parsed = value.parse::<u32>().map_err(|_| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "line {line_number}: invalid value '{value}' for [Service] RestartLimit (expected an unsigned 32-bit integer)"
+                    ),
+                })?;
+                restart_limit = Some(parsed);
+            }
+            (_, unsupported_key) => {
+                return parse_error(
+                    path,
+                    line_number,
+                    format!("unsupported attribute [{section}] {unsupported_key}"),
+                );
+            }
+        }
+    }
+
+    if !seen_service_section {
+        return parse_error(path, 1, "missing required [Service] section");
+    }
+
+    let program = match program {
+        Some(program) => program,
+        None => return parse_error(path, 1, "missing required [Service] ExecStart attribute"),
+    };
+
+    Ok(ServiceConfig {
+        name,
+        execution: ExecutionConfig {
+            program,
+            args,
+            working_directory,
+            environment,
+            environment_file,
+        },
+        startup: StartupConfig {
+            requires,
+            wants,
+            after,
+            before,
+        },
+        supervision: SupervisionConfig {
+            service_type,
+            restart,
+            restart_delay,
+            restart_limit,
+            on_failure,
+        },
+    })
+}
+
+fn derive_service_name(path: &Path) -> Result<String, ConfigError> {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .ok_or_else(|| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: "cannot derive a service name from the configuration filename".to_string(),
+        })?;
+    Ok(stem.to_string())
+}
+
+fn parse_error<T>(path: &Path, line: usize, message: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: format!("line {line}: {}", message.into()),
+    })
+}
+
+// Extend a vector for an attribute with whitespace-separated names
+fn extend_names(
+    destination: &mut Vec<String>,
+    value: &str,
+    path: &Path,
+    line: usize,
+    attribute: &str,
+) -> Result<(), ConfigError> {
+    if value.is_empty() {
+        return parse_error(
+            path,
+            line,
+            format!(
+                "invalid value '' for attribute {attribute} (expected whitespace-separated names)"
+            ),
+        );
+    }
+    destination.extend(value.split_whitespace().map(str::to_string));
+    Ok(())
+}
+
+fn parse_path(
+    value: &str,
+    path: &Path,
+    line: usize,
+    attribute: &str,
+) -> Result<PathBuf, ConfigError> {
+    if value.is_empty() {
+        return parse_error(
+            path,
+            line,
+            format!("invalid value '' for [Service] {attribute}"),
+        );
+    }
+    if value.contains('\0') {
+        return parse_error(
+            path,
+            line,
+            format!(
+                "invalid value '{value}' for [Service] {attribute}: path contains a NUL character"
+            ),
+        );
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("duration is empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("duration must not be negative".to_string());
+    }
+
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+
+    let (number_part, unit_part) = trimmed.split_at(split);
+    let number_text = number_part.trim();
+    let suffix = unit_part.trim().to_ascii_lowercase();
+
+    if number_text.is_empty() {
+        return Err("missing numeric value".to_string());
+    }
+
+    let number: f64 = number_text
+        .parse()
+        .map_err(|_| "duration is not numeric".to_string())?;
+
+    if !number.is_finite() || number < 0.0 {
+        return Err("duration must be a finite non-negative number".to_string());
+    }
+
+    let multiplier = match suffix.as_str() {
+        "" | "s" | "sec" | "seconds" => 1.0,
+        "ms" | "milliseconds" => 0.001,
+        "m" | "min" | "minutes" => 60.0,
+        "h" | "hours" => 3600.0,
+        invalid => return Err(format!("unsupported duration unit '{invalid}'")),
+    };
+
+    Ok(Duration::from_secs_f64(number * multiplier))
+}
+
+fn shell_split(value: &str) -> Result<Vec<String>, String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut token_started = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let chars = value.chars();
+
+    for character in chars {
+        if escaped {
+            token.push(character);
+            token_started = true;
+            escaped = false;
+            continue;
+        }
+
+        if character == '\\' {
+            escaped = true;
+            token_started = true;
+            continue;
+        }
+
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            } else {
+                token.push(character);
+            }
+            continue;
+        }
+
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                token_started = true;
+            }
+            character if character.is_whitespace() => {
+                if token_started {
+                    tokens.push(std::mem::take(&mut token));
+                    token_started = false;
+                }
+            }
+            _ => {
+                token.push(character);
+                token_started = true;
+            }
+        }
+    }
+
+    if escaped {
+        token.push('\\');
+    }
+    if quote.is_some() {
+        return Err("unterminated quoted argument".to_string());
+    }
+    if token_started {
+        tokens.push(token);
+    }
+
+    Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(path: &str, contents: &str) -> Result<ServiceConfig, ConfigError> {
+        parse_service_config(Path::new(path), contents)
+    }
+
+    #[test]
+    fn parses_minimal_and_defaults() {
+        let config = parse("example.service", "[Service]\nExecStart=/bin/true\n").unwrap();
+        assert_eq!(config.name, "example");
+        assert_eq!(config.execution.program, "/bin/true");
+        assert!(config.execution.args.is_empty());
+        assert_eq!(config.supervision.service_type, ServiceType::Simple);
+        assert_eq!(config.supervision.restart, None);
+        assert_eq!(config.supervision.restart_delay, None);
+        assert_eq!(config.supervision.restart_limit, None);
+        assert!(config.startup.requires.is_empty());
+    }
+
+    #[test]
+    fn parses_fully_populated_configuration() {
+        let config = parse(
+            "/units/example.service",
+            r#"[Unit]
+Requires=database cache
+Wants=network
+After=database
+Before=another-service
+OnFailure=notify clean-up
+[Service]
+Type=notify
+ExecStart=/usr/bin/example --verbose --port "8080"
+WorkingDirectory=/var/lib/example
+Environment=MODE=production
+Environment=LOG_LEVEL=debug
+EnvironmentFile=/etc/example/environment /etc/example/local
+Restart=on-failure
+RestartSec=5
+RestartLimit=3
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.name, "example");
+        assert_eq!(config.startup.requires, vec!["database", "cache"]);
+        assert_eq!(config.startup.wants, vec!["network"]);
+        assert_eq!(config.execution.args, vec!["--verbose", "--port", "8080"]);
+        assert_eq!(
+            config.execution.environment,
+            vec!["MODE=production", "LOG_LEVEL=debug"]
+        );
+        assert_eq!(config.execution.environment_file.len(), 2);
+        assert_eq!(config.supervision.service_type, ServiceType::Notify);
+        assert_eq!(config.supervision.restart, Some(RestartPolicy::OnFailure));
+        assert_eq!(
+            config.supervision.restart_delay,
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(config.supervision.restart_limit, Some(3));
+        assert_eq!(config.supervision.on_failure, vec!["notify", "clean-up"]);
+    }
+
+    #[test]
+    fn parses_quoted_and_escaped_exec_arguments() {
+        let config = parse(
+            "demo.service",
+            "[Service]\nExecStart=/bin/tool 'hello world' \"two words\" escaped\\ arg\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.execution.args,
+            vec!["hello world", "two words", "escaped arg"]
+        );
+    }
+
+    #[test]
+    fn parses_duration_units_and_zero_limit() {
+        let config = parse(
+            "timer.service",
+            "[Service]\nExecStart=/bin/true\nRestart=always\nRestartSec=250ms\nRestartLimit=0\n",
+        )
+        .unwrap();
+        assert_eq!(config.supervision.restart, Some(RestartPolicy::Always));
+        assert_eq!(
+            config.supervision.restart_delay,
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(config.supervision.restart_limit, Some(0));
+    }
+
+    #[test]
+    fn rejects_missing_service_section() {
+        let error = parse("missing.service", "[Unit]\nRequires=database\n").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing required [Service] section")
+        );
+    }
+
+    #[test]
+    fn rejects_missing_execstart() {
+        let error = parse("missing.service", "[Service]\nType=simple\n").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing required [Service] ExecStart")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_enum_values_and_numbers() {
+        for (contents, expected) in [
+            (
+                "[Service]\nExecStart=/bin/true\nType=oneshot\n",
+                "invalid value",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nRestart=sometimes\n",
+                "invalid value",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nRestartSec=-1\n",
+                "duration must not be negative",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nRestartLimit=large\n",
+                "unsigned 32-bit integer",
+            ),
+        ] {
+            let error = parse("invalid.service", contents).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_unknown_and_description_attributes() {
+        let cases = [
+            ("[Service]\nExecStart /bin/true\n", "malformed key-value"),
+            ("[Other]\nExecStart=/bin/true\n", "unsupported section"),
+            (
+                "[Unit]\nDescription=Example\n[Service]\nExecStart=/bin/true\n",
+                "unsupported attribute",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nBogus=value\n",
+                "unsupported attribute",
+            ),
+        ];
+        for (contents, expected) in cases {
+            let error = parse("invalid.service", contents).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_execstart() {
+        for contents in [
+            "[Service]\nExecStart=\n",
+            "[Service]\nExecStart=\"unterminated\n",
+        ] {
+            let error = parse("invalid.service", contents).unwrap_err();
+            assert!(
+                error.to_string().contains("ExecStart") || error.to_string().contains("quoted")
+            );
+        }
+    }
+}
