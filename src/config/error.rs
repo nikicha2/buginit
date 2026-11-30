@@ -4,7 +4,7 @@ use std::path::PathBuf;
 pub enum ConfigError {
     Io(std::io::Error),
     Parse { path: PathBuf, message: String },
-    Validation(String),
+    Validation { path: PathBuf, message: String },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -14,9 +14,11 @@ impl std::fmt::Display for ConfigError {
             Self::Parse { path, message } => {
                 write!(f, "Failed to parse {}: {message}", path.display())
             }
-            Self::Validation(message) => {
-                write!(f, "Configuration validation error: {message}")
-            }
+            Self::Validation { path, message } => write!(
+                f,
+                "Configuration validation error in {}: {message}",
+                path.display()
+            ),
         }
     }
 }

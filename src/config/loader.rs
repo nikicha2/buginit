@@ -224,6 +224,21 @@ mod tests {
         assert!(error.to_string().contains("invalid.service"));
     }
 
+    #[test]
+    fn returns_validation_error_with_file_path() {
+        let directory = TempDirectory::new();
+        directory.write(
+            "invalid.service",
+            "[Service]\nExecStart=/bin/true\nEnvironment=9BAD=value\n",
+        );
+
+        let error = load_service_configs(directory.path()).unwrap_err();
+
+        assert!(matches!(error, ConfigError::Validation { .. }));
+        assert!(error.to_string().contains("invalid.service"));
+        assert!(error.to_string().contains("invalid variable name"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn ignores_symlinks() {

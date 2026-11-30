@@ -160,6 +160,15 @@ pub(crate) fn parse_service_config(
                         "invalid [Service] ExecStart: executable contains a NUL character",
                     );
                 }
+                for argument in tokens.iter().skip(1) {
+                    if argument.contains('\0') {
+                        return parse_error(
+                            path,
+                            line_number,
+                            "invalid [Service] ExecStart: argument contains a NUL character",
+                        );
+                    }
+                }
                 program = Some(tokens[0].clone());
                 args = tokens.into_iter().skip(1).collect();
             }
@@ -182,6 +191,7 @@ pub(crate) fn parse_service_config(
                         "invalid value '' for [Service] Environment (expected NAME=value)",
                     );
                 }
+                reject_nul(value, path, line_number, "[Service] Environment entry")?;
                 environment.push(value.to_string());
             }
             ("Service", "EnvironmentFile") => {
@@ -291,7 +301,12 @@ pub(crate) fn parse_service_config(
         },
     };
 
-    crate::config::validation::validate_service_config(&config)?;
+    crate::config::validation::validate_service_config(&config).map_err(|message| {
+        ConfigError::Validation {
+            path: path.to_path_buf(),
+            message,
+        }
+    })?;
 
     Ok(config)
 }
@@ -314,6 +329,17 @@ fn parse_error<T>(path: &Path, line: usize, message: impl Into<String>) -> Resul
         path: path.to_path_buf(),
         message: format!("line {line}: {}", message.into()),
     })
+}
+
+fn reject_nul(value: &str, path: &Path, line: usize, context: &str) -> Result<(), ConfigError> {
+    if value.contains('\0') {
+        return parse_error(
+            path,
+            line,
+            format!("invalid {context}: value contains a NUL character"),
+        );
+    }
+    Ok(())
 }
 
 // Extend a vector for an attribute with whitespace-separated names
@@ -350,15 +376,7 @@ fn parse_path(
             format!("invalid value '' for [Service] {attribute}"),
         );
     }
-    if value.contains('\0') {
-        return parse_error(
-            path,
-            line,
-            format!(
-                "invalid value '{value}' for [Service] {attribute}: path contains a NUL character"
-            ),
-        );
-    }
+    reject_nul(value, path, line, &format!("[Service] {attribute}"))?;
     Ok(PathBuf::from(value))
 }
 
@@ -399,7 +417,13 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
         invalid => return Err(format!("unsupported duration unit '{invalid}'")),
     };
 
-    Ok(Duration::from_secs_f64(number * multiplier))
+    let converted = number * multiplier;
+    if !converted.is_finite() {
+        return Err("duration is outside the representable range".to_string());
+    }
+
+    Duration::try_from_secs_f64(converted)
+        .map_err(|_| "duration is outside the representable range".to_string())
 }
 
 fn shell_split(value: &str) -> Result<Vec<String>, String> {
@@ -676,6 +700,91 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
                 error.to_string().contains("ExecStart") || error.to_string().contains("quoted")
             );
         }
+    }
+
+    #[test]
+    fn rejects_duration_overflow() {
+        for duration in [
+            "999999999999999999999999999999999999h",
+            "999999999999999999999999999999999999min",
+        ] {
+            let contents =
+                format!("[Service]\nExecStart=/bin/true\nRestart=always\nRestartSec={duration}\n");
+            let error = parse("overflow.service", &contents).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("duration is outside the representable range"),
+                "{error}"
+            );
+        }
+
+        assert!(parse_duration("NaN").is_err());
+        assert!(parse_duration("inf").is_err());
+    }
+
+    #[test]
+    fn rejects_nul_characters_in_execstart_and_environment() {
+        let cases = [
+            (
+                "[Service]\nExecStart=/bin/true\0ignored\n",
+                "executable contains a NUL character",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true argument\0ignored\n",
+                "argument contains a NUL character",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nEnvironment=BAD\0NAME=value\n",
+                "Environment entry",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nEnvironment=NAME=bad\0value\n",
+                "Environment entry",
+            ),
+        ];
+
+        for (contents, expected) in cases {
+            let error = parse("nul.service", contents).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        let valid = parse(
+            "valid.service",
+            "[Service]\nExecStart=/bin/true 'hello world'\nEnvironment=NAME=hello\n",
+        );
+        assert!(valid.is_ok());
+    }
+
+    #[test]
+    fn semantic_validation_errors_include_the_source_path() {
+        let environment_error = parse(
+            "/units/environment.service",
+            "[Service]\nExecStart=/bin/true\nEnvironment=9BAD=value\n",
+        )
+        .unwrap_err();
+        assert!(
+            environment_error
+                .to_string()
+                .contains("environment.service")
+        );
+        assert!(
+            environment_error
+                .to_string()
+                .contains("invalid variable name")
+        );
+
+        let relationship_error = parse(
+            "/units/relationship.service",
+            "[Unit]\nBefore=relationship\n[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap_err();
+        assert!(
+            relationship_error
+                .to_string()
+                .contains("relationship.service")
+        );
+        assert!(relationship_error.to_string().contains("self-reference"));
     }
 
     #[test]

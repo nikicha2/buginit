@@ -1,6 +1,6 @@
 use std::{collections::HashSet, error::Error, fmt};
 
-use crate::config::{ConfigError, ServiceConfig};
+use crate::config::ServiceConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuplicateServiceNameError {
@@ -31,18 +31,16 @@ pub(crate) fn validate_unique_names(
     Ok(())
 }
 
-pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), ConfigError> {
+pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), String> {
     for entry in &config.execution.environment {
-        let (name, _value) = entry.split_once('=').ok_or_else(|| {
-            validation_error(format!(
-                "invalid environment entry '{entry}': missing '=' separator"
-            ))
-        })?;
+        let (name, _value) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid environment entry '{entry}': missing '=' separator"))?;
 
         if name.is_empty() {
-            return Err(validation_error(format!(
+            return Err(format!(
                 "invalid environment entry '{entry}': variable name is empty"
-            )));
+            ));
         }
 
         let valid_name = name
@@ -53,9 +51,9 @@ pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), Conf
                 .bytes()
                 .all(|character| character.is_ascii_alphanumeric() || character == b'_');
         if !valid_name {
-            return Err(validation_error(format!(
+            return Err(format!(
                 "invalid environment entry '{entry}': invalid variable name '{name}'"
-            )));
+            ));
         }
     }
 
@@ -67,16 +65,16 @@ pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), Conf
 
     if config.supervision.restart.is_none() {
         if config.supervision.restart_delay.is_some() {
-            return Err(validation_error(format!(
+            return Err(format!(
                 "service '{}' specifies restart_delay but has no restart policy",
                 config.name
-            )));
+            ));
         }
         if config.supervision.restart_limit.is_some() {
-            return Err(validation_error(format!(
+            return Err(format!(
                 "service '{}' specifies restart_limit but has no restart policy",
                 config.name
-            )));
+            ));
         }
     }
 
@@ -87,29 +85,25 @@ fn validate_relationship(
     config: &ServiceConfig,
     relationship: &str,
     references: &[String],
-) -> Result<(), ConfigError> {
+) -> Result<(), String> {
     let mut seen = HashSet::new();
 
     for referenced_name in references {
         if !seen.insert(referenced_name.as_str()) {
-            return Err(validation_error(format!(
+            return Err(format!(
                 "duplicate service name '{referenced_name}' in {relationship} relationship list"
-            )));
+            ));
         }
 
         if referenced_name == &config.name {
-            return Err(validation_error(format!(
+            return Err(format!(
                 "service '{}' contains a self-reference in {relationship}",
                 config.name
-            )));
+            ));
         }
     }
 
     Ok(())
-}
-
-fn validation_error(message: String) -> ConfigError {
-    ConfigError::Validation(message)
 }
 
 #[cfg(test)]
