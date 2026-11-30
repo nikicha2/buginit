@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::config::ServiceConfig;
 
@@ -55,6 +55,56 @@ impl StartupGraph {
         }
 
         Ok(Self { nodes, ordering })
+    }
+
+    pub(crate) fn startup_order(&self) -> Result<Vec<usize>, StartupGraphError> {
+        let mut indegree = vec![0usize; self.nodes.len()];
+
+        for neighbors in &self.ordering {
+            for &neighbor in neighbors {
+                if neighbor < indegree.len() {
+                    indegree[neighbor] += 1;
+                }
+            }
+        }
+
+        let mut eligible = BTreeSet::new();
+        for (index, degree) in indegree.iter().enumerate() {
+            if *degree == 0 {
+                eligible.insert((self.nodes[index].name.clone(), index));
+            }
+        }
+
+        let mut order = Vec::with_capacity(self.nodes.len());
+        while let Some((_name, index)) = eligible.pop_first() {
+            order.push(index);
+
+            if let Some(neighbors) = self.ordering.get(index) {
+                for &neighbor in neighbors {
+                    if neighbor >= indegree.len() {
+                        continue;
+                    }
+
+                    indegree[neighbor] -= 1;
+                    if indegree[neighbor] == 0 {
+                        eligible.insert((self.nodes[neighbor].name.clone(), neighbor));
+                    }
+                }
+            }
+        }
+
+        if order.len() != self.nodes.len() {
+            let mut remaining = Vec::new();
+            for (index, degree) in indegree.iter().enumerate() {
+                if *degree > 0 {
+                    remaining.push(self.nodes[index].name.clone());
+                }
+            }
+            remaining.sort();
+            return Err(StartupGraphError::OrderingCycle(remaining));
+        }
+
+        Ok(order)
     }
 }
 
@@ -369,6 +419,222 @@ mod tests {
 
         assert!(graph.ordering[0].is_empty());
         assert!(graph.ordering[1].is_empty());
+    }
+
+    #[test]
+    fn empty_graph_has_empty_startup_order() {
+        let graph = StartupGraph {
+            nodes: vec![],
+            ordering: vec![],
+        };
+        assert_eq!(graph.startup_order().unwrap(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn single_node_has_single_startup_order() {
+        let graph = StartupGraph::new(&[service("only", StartupConfig::default())]).unwrap();
+        assert_eq!(graph.startup_order().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn independent_nodes_are_ordered_lexicographically() {
+        let services = vec![
+            service("gamma", StartupConfig::default()),
+            service("alpha", StartupConfig::default()),
+            service("beta", StartupConfig::default()),
+        ];
+        let graph = StartupGraph::new(&services).unwrap();
+
+        assert_eq!(
+            startup_names(&graph, &graph.startup_order().unwrap()),
+            vec!["alpha", "beta", "gamma"]
+        );
+    }
+
+    #[test]
+    fn chain_produces_correct_startup_order() {
+        let services = vec![
+            service("c", StartupConfig::default()),
+            service("b", startup(&[], &[], &["c"], &[])),
+            service("a", startup(&[], &[], &["b"], &[])),
+        ];
+        let graph = StartupGraph::new(&services).unwrap();
+
+        assert_eq!(
+            startup_names(&graph, &graph.startup_order().unwrap()),
+            vec!["c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn branches_produce_a_valid_deterministic_order() {
+        let services = vec![
+            service("root", StartupConfig::default()),
+            service("beta", startup(&[], &[], &["root"], &[])),
+            service("gamma", startup(&[], &[], &["root"], &[])),
+        ];
+        let graph = StartupGraph::new(&services).unwrap();
+        let order = graph.startup_order().unwrap();
+
+        assert_eq!(startup_names(&graph, &order), vec!["root", "beta", "gamma"]);
+        assert_every_edge_precedes_target(&graph, &order);
+    }
+
+    #[test]
+    fn newly_eligible_node_obeys_lexicographic_tie_breaking() {
+        let services = vec![
+            service("gamma", StartupConfig::default()),
+            service("alpha", startup(&[], &[], &[], &["beta"])),
+            service("beta", StartupConfig::default()),
+        ];
+        let graph = StartupGraph::new(&services).unwrap();
+
+        assert_eq!(
+            startup_names(&graph, &graph.startup_order().unwrap()),
+            vec!["alpha", "beta", "gamma"]
+        );
+    }
+
+    #[test]
+    fn startup_order_respects_every_adjacency_edge() {
+        let graph = StartupGraph::new(&[
+            service("a", StartupConfig::default()),
+            service("b", StartupConfig::default()),
+            service("c", startup(&[], &[], &[], &["b"])),
+        ])
+        .unwrap();
+        let order = graph.startup_order().unwrap();
+
+        assert_every_edge_precedes_target(&graph, &order);
+    }
+
+    #[test]
+    fn simple_cycle_returns_error() {
+        let graph = StartupGraph {
+            nodes: vec![
+                StartupNode {
+                    name: "a".to_string(),
+                    config: StartupConfig::default(),
+                },
+                StartupNode {
+                    name: "b".to_string(),
+                    config: StartupConfig::default(),
+                },
+            ],
+            ordering: vec![vec![1], vec![0]],
+        };
+
+        assert!(matches!(
+             graph.startup_order(),
+             Err(StartupGraphError::OrderingCycle(names)) if names == vec!["a", "b"]
+        ));
+    }
+
+    #[test]
+    fn cycle_alongside_disconnected_node_returns_error() {
+        let graph = StartupGraph {
+            nodes: vec![
+                StartupNode {
+                    name: "alpha".to_string(),
+                    config: StartupConfig::default(),
+                },
+                StartupNode {
+                    name: "beta".to_string(),
+                    config: StartupConfig::default(),
+                },
+                StartupNode {
+                    name: "gamma".to_string(),
+                    config: StartupConfig::default(),
+                },
+            ],
+            ordering: vec![vec![], vec![2], vec![1]],
+        };
+
+        assert!(matches!(
+             graph.startup_order(),
+             Err(StartupGraphError::OrderingCycle(names)) if names == vec!["beta", "gamma"]
+        ));
+    }
+
+    #[test]
+    fn self_loop_returns_error() {
+        let graph = StartupGraph {
+            nodes: vec![StartupNode {
+                name: "a".to_string(),
+                config: StartupConfig::default(),
+            }],
+            ordering: vec![vec![0]],
+        };
+
+        assert!(matches!(
+             graph.startup_order(),
+             Err(StartupGraphError::OrderingCycle(names)) if names == vec!["a"]
+        ));
+    }
+
+    #[test]
+    fn graph_without_cycles_succeeds() {
+        let graph = StartupGraph::new(&[
+            service("b", StartupConfig::default()),
+            service("a", startup(&[], &[], &[], &["b"])),
+        ])
+        .unwrap();
+
+        assert!(graph.startup_order().is_ok());
+    }
+
+    #[test]
+    fn repeated_calls_return_identical_order() {
+        let graph = StartupGraph::new(&[
+            service("gamma", StartupConfig::default()),
+            service("alpha", StartupConfig::default()),
+            service("beta", StartupConfig::default()),
+        ])
+        .unwrap();
+
+        assert_eq!(graph.startup_order(), graph.startup_order());
+    }
+
+    #[test]
+    fn equivalent_graphs_with_different_input_order_have_same_name_order() {
+        let forward = StartupGraph::new(&[
+            service("a", StartupConfig::default()),
+            service("b", startup(&[], &[], &["a"], &[])),
+            service("c", StartupConfig::default()),
+        ])
+        .unwrap();
+        let reversed = StartupGraph::new(&[
+            service("c", StartupConfig::default()),
+            service("b", startup(&[], &[], &["a"], &[])),
+            service("a", StartupConfig::default()),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            startup_names(&forward, &forward.startup_order().unwrap()),
+            startup_names(&reversed, &reversed.startup_order().unwrap())
+        );
+    }
+
+    fn startup_names(graph: &StartupGraph, order: &[usize]) -> Vec<String> {
+        order
+            .iter()
+            .map(|&index| graph.nodes[index].name.clone())
+            .collect()
+    }
+
+    fn assert_every_edge_precedes_target(graph: &StartupGraph, order: &[usize]) {
+        let positions = order
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| (index, position))
+            .collect::<std::collections::HashMap<_, _>>();
+
+        for (source, neighbors) in graph.ordering.iter().enumerate() {
+            for &target in neighbors {
+                assert!(positions[&source] < positions[&target]);
+            }
+        }
     }
 
     fn assert_missing_reference(

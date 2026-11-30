@@ -24,6 +24,7 @@ impl fmt::Display for RelationshipType {
 #[allow(dead_code)]
 pub(crate) enum StartupGraphError {
     DuplicateServiceName(String),
+    OrderingCycle(Vec<String>),
     MissingReference {
         service: String,
         relationship: RelationshipType,
@@ -36,6 +37,13 @@ impl fmt::Display for StartupGraphError {
         match self {
             Self::DuplicateServiceName(name) => {
                 write!(formatter, "duplicate service name: {name}")
+            }
+            Self::OrderingCycle(services) => {
+                write!(
+                    formatter,
+                    "ordering cycle detected among services: {:?}",
+                    services
+                )
             }
             Self::MissingReference {
                 service,
