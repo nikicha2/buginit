@@ -34,7 +34,9 @@ pub(crate) fn process_exit_from_wait_status(status: libc::c_int) -> ProcessExit 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceState {
     Pending,
-    Started,
+    Starting,
+    #[allow(dead_code)]
+    Ready,
     Failed,
     Exited(ProcessExit),
 }
@@ -100,7 +102,7 @@ pub(crate) fn start_services(
 
             let requires_ready =
                 service.startup.requires.iter().all(|dependency| {
-                    registry.states.get(dependency) == Some(&ServiceState::Started)
+                    registry.states.get(dependency) == Some(&ServiceState::Starting)
                 });
 
             let requires_failed = service.startup.requires.iter().any(|dependency| {
@@ -130,10 +132,10 @@ pub(crate) fn start_services(
 
             match service_starter::start_service(service) {
                 Ok(pid) => {
-                    println!("Started {} with PID {}", service.name, pid);
+                    println!("Starting {} with PID {}", service.name, pid);
                     registry
                         .states
-                        .insert(service.name.clone(), ServiceState::Started);
+                        .insert(service.name.clone(), ServiceState::Starting);
 
                     if let Ok(pid) = libc::pid_t::try_from(pid) {
                         registry.associate_pid(pid, service.name.clone());
@@ -242,7 +244,7 @@ mod tests {
         let mut registry = ServiceRegistry::default();
         registry
             .states
-            .insert("database".to_string(), ServiceState::Started);
+            .insert("database".to_string(), ServiceState::Starting);
 
         registry.associate_pid(1234, "database".to_string());
 
@@ -253,11 +255,29 @@ mod tests {
     }
 
     #[test]
+    fn starting_and_ready_are_distinct_states() {
+        assert_ne!(ServiceState::Starting, ServiceState::Ready);
+
+        let mut registry = ServiceRegistry::default();
+        registry
+            .states
+            .insert("worker".to_string(), ServiceState::Starting);
+
+        assert_eq!(registry.states()["worker"], ServiceState::Starting);
+
+        registry
+            .states
+            .insert("worker".to_string(), ServiceState::Ready);
+
+        assert_eq!(registry.states()["worker"], ServiceState::Ready);
+    }
+
+    #[test]
     fn child_exit_updates_service_and_removes_pid() {
         let mut registry = ServiceRegistry::default();
         registry
             .states
-            .insert("worker".to_string(), ServiceState::Started);
+            .insert("worker".to_string(), ServiceState::Starting);
         registry.associate_pid(4321, "worker".to_string());
 
         let handled = registry.handle_child_exit(4321, 7 << 8);
@@ -278,10 +298,10 @@ mod tests {
         let mut registry = ServiceRegistry::default();
         registry
             .states
-            .insert("worker".to_string(), ServiceState::Started);
+            .insert("worker".to_string(), ServiceState::Starting);
 
         assert_eq!(registry.handle_child_exit(9999, 0), None);
-        assert_eq!(registry.states()["worker"], ServiceState::Started);
+        assert_eq!(registry.states()["worker"], ServiceState::Starting);
     }
 
     #[test]

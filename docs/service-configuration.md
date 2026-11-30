@@ -43,7 +43,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** One or more whitespace-separated service names, for example `Requires=database cache`.
 - **Default:** No required services.
 - **Validation:** Duplicate service names within the list and references to the service itself are rejected. References to other services are not checked during configuration parsing; they are resolved when building the startup graph.
-- **Implementation status:** **Partially implemented.** The configuration parser and validator handle this attribute. Runtime dependency handling is not yet fully implemented. In particular, the distinction between a process being `Started` and a service being `Ready` is not yet implemented.
+- **Implementation status:** **Partially implemented.** The configuration parser and validator handle this attribute. Runtime dependency handling is not yet fully implemented. The runtime distinguishes `Starting` and `Ready` states, but the existing starter does not yet transition successfully spawned services to `Ready`.
 
 ### `[Unit] Wants`
 
@@ -90,7 +90,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   - **`notify`:** The service is considered ready only after it explicitly notifies Buginit that its initialization has completed. This allows a service to perform initialization tasks before other services that depend on its readiness are allowed to start.
 - **Default:** `simple`.
 - **Validation:** Any value other than `simple` or `notify` is rejected. The attribute may only be specified once.
-- **Implementation status:** **Partially implemented.** Both values are parsed and stored, but the runtime currently treats them identically. Services are considered `Started` after their processes are successfully spawned. The notification mechanism required by `notify` and the separate readiness state are not yet implemented.
+- **Implementation status:** **Partially implemented.** Both values are parsed and stored, but the runtime currently treats them identically. Successfully spawned processes enter `Starting`; `Ready` exists as a separate state, but no startup type currently causes a transition to it. The notification mechanism required by `notify` is not implemented.
 
 ### `[Service] ExecStart`
 
