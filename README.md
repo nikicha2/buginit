@@ -1,4 +1,4 @@
-# init-system-diploma
+# Buginit
 
 ## QEMU Testing
 
