@@ -6,7 +6,9 @@ mod process;
 use std::sync::mpsc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let services = config::ordered_processes();
+    let services = config::loader::load_service_configs(std::path::Path::new(
+        config::loader::DEFAULT_CONFIG_DIRECTORY,
+    ))?;
 
     let (tx, rx) = mpsc::channel();
 
