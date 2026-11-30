@@ -267,7 +267,7 @@ pub(crate) fn parse_service_config(
         None => return parse_error(path, 1, "missing required [Service] ExecStart attribute"),
     };
 
-    Ok(ServiceConfig {
+    let config = ServiceConfig {
         name,
         execution: ExecutionConfig {
             program,
@@ -289,7 +289,11 @@ pub(crate) fn parse_service_config(
             restart_limit,
             on_failure,
         },
-    })
+    };
+
+    crate::config::validation::validate_service_config(&config)?;
+
+    Ok(config)
 }
 
 fn derive_service_name(path: &Path) -> Result<String, ConfigError> {
@@ -626,6 +630,40 @@ RestartLimit=3
             let error = parse("invalid.service", contents).unwrap_err();
             assert!(
                 error.to_string().contains("ExecStart") || error.to_string().contains("quoted")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_semantic_validation_errors() {
+        let cases = [
+            (
+                "[Service]\nExecStart=/bin/true\nEnvironment=9BAD=value\n",
+                "invalid variable name",
+            ),
+            (
+                "[Unit]\nRequires=database database\n[Service]\nExecStart=/bin/true\n",
+                "duplicate",
+            ),
+            (
+                "[Unit]\nBefore=self\n[Service]\nExecStart=/bin/true\n",
+                "self-reference",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nRestartSec=1s\n",
+                "restart_delay",
+            ),
+            (
+                "[Service]\nExecStart=/bin/true\nRestartLimit=0\n",
+                "restart_limit",
+            ),
+        ];
+
+        for (contents, expected) in cases {
+            let error = parse("self.service", contents).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "expected '{expected}', got '{error}'"
             );
         }
     }
