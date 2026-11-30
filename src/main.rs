@@ -2,6 +2,7 @@ mod config;
 mod event;
 mod event_loop;
 mod process;
+mod startup_graph;
 
 use std::sync::mpsc;
 
