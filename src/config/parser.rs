@@ -418,18 +418,30 @@ fn shell_split(value: &str) -> Result<Vec<String>, String> {
             continue;
         }
 
-        if character == '\\' {
-            escaped = true;
-            token_started = true;
-            continue;
-        }
-
         if let Some(active_quote) = quote {
-            if character == active_quote {
+            if active_quote == '\'' {
+                if character == '\'' {
+                    quote = None;
+                } else {
+                    token.push(character);
+                }
+                continue;
+            }
+
+            if character == '\\' {
+                escaped = true;
+                token_started = true;
+            } else if character == active_quote {
                 quote = None;
             } else {
                 token.push(character);
             }
+            continue;
+        }
+
+        if character == '\\' {
+            escaped = true;
+            token_started = true;
             continue;
         }
 
@@ -538,6 +550,38 @@ RestartLimit=3
         assert_eq!(
             config.execution.args,
             vec!["hello world", "two words", "escaped arg"]
+        );
+    }
+
+    #[test]
+    fn preserves_backslashes_and_double_quotes_inside_single_quotes() {
+        let config = parse(
+            "demo.service",
+            r#"[Service]
+ExecStart=/bin/tool 'a\b' 'a\ b' 'echo "hello"'
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.execution.args,
+            vec![r"a\b", r"a\ b", r#"echo "hello""#]
+        );
+    }
+
+    #[test]
+    fn preserves_backslash_escaping_unquoted_and_in_double_quotes() {
+        let config = parse(
+            "demo.service",
+            r#"[Service]
+ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.execution.args,
+            vec!["escaped arg", r#"say "hello""#, r"back\slash"]
         );
     }
 
