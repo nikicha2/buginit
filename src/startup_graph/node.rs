@@ -1,6 +1,7 @@
 use crate::config::{ServiceConfig, StartupConfig};
 
 #[allow(dead_code)]
+#[derive(Debug)]
 pub(crate) struct StartupNode {
     pub name: String,
     pub config: StartupConfig,
