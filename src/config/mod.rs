@@ -5,7 +5,6 @@ mod startup;
 mod supervision;
 
 pub mod loader;
-#[allow(dead_code)]
 pub mod parser;
 pub mod validation;
 
