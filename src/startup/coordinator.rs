@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 use crate::config::loader::load_service_configs;
@@ -12,13 +14,8 @@ pub(crate) enum StartupCoordinatorError {
     ConfigurationLoading(ConfigError),
     GraphConstruction(StartupGraphError),
     StartupOrderCalculation(StartupGraphError),
-    UnsupportedServiceType {
-        service: String,
-    },
-    ProcessSpawn {
-        service: String,
-        error: std::io::Error,
-    },
+    UnsupportedServiceType { service: String },
+    DependencyCycle { cycle: Vec<String> },
 }
 
 impl fmt::Display for StartupCoordinatorError {
@@ -39,8 +36,12 @@ impl fmt::Display for StartupCoordinatorError {
                     "service '{service}' uses unsupported Type=notify"
                 )
             }
-            Self::ProcessSpawn { service, error } => {
-                write!(formatter, "failed to start service '{service}': {error}")
+            Self::DependencyCycle { cycle } => {
+                write!(
+                    formatter,
+                    "mandatory dependency cycle detected: {}",
+                    cycle.join(" -> ")
+                )
             }
         }
     }
@@ -51,8 +52,7 @@ impl Error for StartupCoordinatorError {
         match self {
             Self::ConfigurationLoading(error) => Some(error),
             Self::GraphConstruction(error) | Self::StartupOrderCalculation(error) => Some(error),
-            Self::ProcessSpawn { error, .. } => Some(error),
-            Self::UnsupportedServiceType { .. } => None,
+            Self::UnsupportedServiceType { .. } | Self::DependencyCycle { .. } => None,
         }
     }
 }
@@ -116,29 +116,126 @@ impl StartupCoordinator {
     pub(crate) fn start_services(
         &self,
     ) -> Result<process::ServiceRegistry, StartupCoordinatorError> {
+        self.start_services_with(&mut |service, registry| process::start_service(service, registry))
+    }
+
+    fn start_services_with<F>(
+        &self,
+        spawn: &mut F,
+    ) -> Result<process::ServiceRegistry, StartupCoordinatorError>
+    where
+        F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
+    {
         let mut registry = process::initialize_pending_services(&self.configurations);
+        let lookup: HashMap<String, usize> = self
+            .configurations
+            .iter()
+            .enumerate()
+            .map(|(index, service)| (service.name.clone(), index))
+            .collect();
+        let mut visiting: Vec<usize> = Vec::new();
 
         for &config_index in &self.startup_order {
-            let service = &self.configurations[config_index];
+            self.start_config_with(
+                config_index,
+                false,
+                &lookup,
+                &mut registry,
+                spawn,
+                &mut visiting,
+            )?;
+        }
 
-            if service.supervision.service_type != ServiceType::Simple {
-                return Err(StartupCoordinatorError::UnsupportedServiceType {
-                    service: service.name.clone(),
-                });
+        Ok(registry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_config_with<F>(
+        &self,
+        config_index: usize,
+        mandatory_context: bool,
+        lookup: &HashMap<String, usize>,
+        registry: &mut process::ServiceRegistry,
+        spawn: &mut F,
+        visiting: &mut Vec<usize>,
+    ) -> Result<(), StartupCoordinatorError>
+    where
+        F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
+    {
+        let service = &self.configurations[config_index];
+        if !registry.is_pending(&service.name) {
+            return Ok(());
+        }
+
+        if let Some(cycle_start) = visiting.iter().position(|&index| index == config_index) {
+            if mandatory_context {
+                let mut cycle = visiting[cycle_start..]
+                    .iter()
+                    .map(|&index| self.configurations[index].name.clone())
+                    .collect::<Vec<_>>();
+                cycle.push(self.configurations[config_index].name.clone());
+
+                for &index in &visiting[cycle_start..] {
+                    registry.mark_failed(&self.configurations[index].name);
+                }
+                registry.mark_failed(&service.name);
+                return Err(StartupCoordinatorError::DependencyCycle { cycle });
             }
+            return Ok(());
+        }
 
-            match process::start_service(service, &mut registry) {
-                Ok(pid) => println!("Starting {} with PID {}", service.name, pid),
-                Err(error) => {
-                    return Err(StartupCoordinatorError::ProcessSpawn {
-                        service: service.name.clone(),
-                        error,
-                    });
+        visiting.push(config_index);
+
+        for wanted_name in &service.startup.wants {
+            if let Some(&wanted_index) = lookup.get(wanted_name)
+                && let Err(error) =
+                    self.start_config_with(wanted_index, false, lookup, registry, spawn, visiting)
+                && !matches!(
+                    error,
+                    StartupCoordinatorError::UnsupportedServiceType { .. }
+                )
+            {
+                return Err(error);
+            }
+        }
+
+        for required_name in &service.startup.requires {
+            if let Some(&required_index) = lookup.get(required_name) {
+                self.start_config_with(required_index, true, lookup, registry, spawn, visiting)?;
+
+                let required = &self.configurations[required_index];
+                if !registry.is_ready(&required.name) {
+                    println!(
+                        "Cannot start {}: required service {} did not reach Ready",
+                        service.name, required.name
+                    );
+                    registry.mark_failed(&service.name);
+                    visiting.pop();
+                    return Ok(());
                 }
             }
         }
 
-        Ok(registry)
+        visiting.pop();
+
+        let service = &self.configurations[config_index];
+        if !registry.is_pending(&service.name) {
+            return Ok(());
+        }
+
+        if service.supervision.service_type != ServiceType::Simple {
+            registry.mark_failed(&service.name);
+            return Err(StartupCoordinatorError::UnsupportedServiceType {
+                service: service.name.clone(),
+            });
+        }
+
+        let result = spawn(service, registry);
+        if let Ok(pid) = result {
+            println!("Starting {} with PID {}", service.name, pid);
+        }
+
+        Ok(())
     }
 }
 
@@ -181,8 +278,14 @@ mod tests {
     }
 
     fn temp_directory(contents: Option<(String, Vec<u8>)>) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("buginit-coordinator-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "buginit-coordinator-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
 
@@ -256,6 +359,267 @@ mod tests {
             error,
             StartupCoordinatorError::StartupOrderCalculation(StartupGraphError::OrderingCycle(_))
         ));
+    }
+
+    fn relationship_service(
+        name: &str,
+        requires: &[&str],
+        wants: &[&str],
+        after: &[&str],
+        before: &[&str],
+    ) -> ServiceConfig {
+        ServiceConfig {
+            startup: StartupConfig {
+                requires: requires.iter().map(|name| (*name).to_string()).collect(),
+                wants: wants.iter().map(|name| (*name).to_string()).collect(),
+                after: after.iter().map(|name| (*name).to_string()).collect(),
+                before: before.iter().map(|name| (*name).to_string()).collect(),
+            },
+            ..service(name, StartupConfig::default())
+        }
+    }
+
+    fn run_with<F>(
+        coordinator: &StartupCoordinator,
+        mut spawn: F,
+    ) -> Result<process::ServiceRegistry, StartupCoordinatorError>
+    where
+        F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
+    {
+        coordinator.start_services_with(&mut spawn)
+    }
+
+    #[test]
+    fn required_service_starts_before_dependent_and_shared_dependency_starts_once() {
+        let configurations = vec![
+            relationship_service("a", &["c"], &[], &[], &[]),
+            relationship_service("b", &["c"], &[], &[], &[]),
+            relationship_service("c", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let mut pid = 100;
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            pid += 1;
+            process::start_service_with(service, registry, |_service| Ok(pid))
+        })
+        .unwrap();
+
+        assert_eq!(attempts.iter().filter(|name| *name == "c").count(), 1);
+        let c = attempts.iter().position(|name| name == "c").unwrap();
+        let a = attempts.iter().position(|name| name == "a").unwrap();
+        let b = attempts.iter().position(|name| name == "b").unwrap();
+        assert!(c < a && c < b);
+        assert_eq!(registry.states()["c"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["a"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["b"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn failed_required_dependency_blocks_dependent() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &[], &[], &[]),
+            relationship_service("database", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |service| {
+                if service.name == "database" {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "database failed"))
+                } else {
+                    Ok(100)
+                }
+            })
+        })
+        .unwrap();
+
+        assert_eq!(attempts, vec!["database"]);
+        assert_eq!(registry.states()["database"], process::ServiceState::Failed);
+        assert_eq!(registry.states()["api"], process::ServiceState::Failed);
+    }
+
+    #[test]
+    fn all_required_services_must_be_ready() {
+        let configurations = vec![
+            relationship_service("api", &["database", "cache"], &[], &[], &[]),
+            relationship_service("database", &[], &[], &[], &[]),
+            relationship_service("cache", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |service| {
+                if service.name == "cache" {
+                    Err(io::Error::other("cache unavailable"))
+                } else {
+                    Ok(100)
+                }
+            })
+        })
+        .unwrap();
+
+        assert!(attempts.contains(&"database".to_string()));
+        assert!(attempts.contains(&"cache".to_string()));
+        assert!(!attempts.contains(&"api".to_string()));
+        assert_eq!(registry.states()["api"], process::ServiceState::Failed);
+    }
+
+    #[test]
+    fn wanted_service_failure_does_not_block_dependent() {
+        let configurations = vec![
+            relationship_service("api", &[], &["logger"], &[], &[]),
+            relationship_service("logger", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |service| {
+                if service.name == "logger" {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "logger missing"))
+                } else {
+                    Ok(200)
+                }
+            })
+        })
+        .unwrap();
+
+        assert_eq!(attempts, vec!["logger", "api"]);
+        assert_eq!(registry.states()["logger"], process::ServiceState::Failed);
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn shared_wanted_service_is_attempted_once() {
+        let configurations = vec![
+            relationship_service("a", &[], &["logger"], &[], &[]),
+            relationship_service("b", &[], &["logger"], &[], &[]),
+            relationship_service("logger", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut count = 0;
+        let registry = run_with(&coordinator, |service, registry| {
+            if service.name == "logger" {
+                count += 1;
+            }
+            process::start_service_with(service, registry, |_service| Ok(300))
+        })
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(registry.states()["a"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["b"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn combined_requires_and_wants_starts_dependencies_before_api() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &["logger"], &[], &[]),
+            relationship_service("database", &[], &[], &[], &[]),
+            relationship_service("logger", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(400))
+        })
+        .unwrap();
+
+        let api = attempts.iter().position(|name| name == "api").unwrap();
+        assert!(attempts.iter().take(api).any(|name| name == "database"));
+        assert!(attempts.iter().take(api).any(|name| name == "logger"));
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn required_dependency_failure_blocks_combined_service() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &["logger"], &[], &[]),
+            relationship_service("database", &[], &[], &[], &[]),
+            relationship_service("logger", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut logger_attempted = false;
+        let registry = run_with(&coordinator, |service, registry| {
+            if service.name == "logger" {
+                logger_attempted = true;
+            }
+            process::start_service_with(service, registry, |service| {
+                if service.name == "database" {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "database failed"))
+                } else {
+                    Ok(500)
+                }
+            })
+        })
+        .unwrap();
+
+        assert!(logger_attempted);
+        assert_eq!(registry.states()["api"], process::ServiceState::Failed);
+    }
+
+    #[test]
+    fn mandatory_dependency_cycle_reports_error_and_marks_services_failed() {
+        let configurations = vec![
+            relationship_service("a", &["b"], &[], &[], &[]),
+            relationship_service("b", &["a"], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let error = run_with(&coordinator, |service, registry| {
+            process::start_service_with(service, registry, |_service| Ok(600))
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            StartupCoordinatorError::DependencyCycle { .. }
+        ));
+    }
+
+    #[test]
+    fn unsupported_notify_service_is_failed_and_not_started() {
+        let mut notify = relationship_service("notify", &[], &[], &[], &[]);
+        notify.supervision.service_type = ServiceType::Notify;
+        let configurations = vec![notify];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = 0;
+
+        let error = run_with(&coordinator, |service, registry| {
+            attempts += 1;
+            process::start_service_with(service, registry, |_service| Ok(800))
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            StartupCoordinatorError::UnsupportedServiceType { .. }
+        ));
+        assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn dependencies_run_before_dependents_alongside_after_and_before_ordering() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &[], &["cache"], &[]),
+            relationship_service("database", &[], &[], &[], &["cache"]),
+            relationship_service("cache", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(700))
+        })
+        .unwrap();
+
+        let api = attempts.iter().position(|name| name == "api").unwrap();
+        assert!(attempts.iter().take(api).any(|name| name == "database"));
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
     }
 
     #[test]

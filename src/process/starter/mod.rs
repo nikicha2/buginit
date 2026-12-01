@@ -51,6 +51,23 @@ impl ServiceRegistry {
         &self.states
     }
 
+    pub(crate) fn state(&self, service_name: &str) -> Option<ServiceState> {
+        self.states.get(service_name).copied()
+    }
+
+    pub(crate) fn is_pending(&self, service_name: &str) -> bool {
+        self.state(service_name) == Some(ServiceState::Pending)
+    }
+
+    pub(crate) fn is_ready(&self, service_name: &str) -> bool {
+        self.state(service_name) == Some(ServiceState::Ready)
+    }
+
+    pub(crate) fn mark_failed(&mut self, service_name: &str) {
+        self.states
+            .insert(service_name.to_string(), ServiceState::Failed);
+    }
+
     pub(crate) fn associate_pid(&mut self, pid: libc::pid_t, service_name: String) {
         self.pid_to_service.insert(pid, service_name);
     }
@@ -187,6 +204,18 @@ mod tests {
 
         assert_eq!(registry.states()["worker"], ServiceState::Failed);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn pid_conversion_failure_transitions_service_to_failed() {
+        let service = service("worker");
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+
+        // A high u32 value cannot be converted to i32 and must mark the service failed.
+        let error =
+            start_service_with(&service, &mut registry, |_service| Ok(u32::MAX)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
     }
 
     #[test]
