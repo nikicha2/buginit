@@ -3,7 +3,8 @@ use std::fmt;
 use std::path::Path;
 
 use crate::config::loader::load_service_configs;
-use crate::config::{ConfigError, ServiceConfig};
+use crate::config::{ConfigError, ServiceConfig, ServiceType};
+use crate::process;
 use crate::startup_graph::{StartupGraph, StartupGraphError};
 
 #[derive(Debug)]
@@ -11,6 +12,13 @@ pub(crate) enum StartupCoordinatorError {
     ConfigurationLoading(ConfigError),
     GraphConstruction(StartupGraphError),
     StartupOrderCalculation(StartupGraphError),
+    UnsupportedServiceType {
+        service: String,
+    },
+    ProcessSpawn {
+        service: String,
+        error: std::io::Error,
+    },
 }
 
 impl fmt::Display for StartupCoordinatorError {
@@ -25,6 +33,15 @@ impl fmt::Display for StartupCoordinatorError {
             Self::StartupOrderCalculation(error) => {
                 write!(formatter, "failed to calculate startup order: {error}")
             }
+            Self::UnsupportedServiceType { service } => {
+                write!(
+                    formatter,
+                    "service '{service}' uses unsupported Type=notify"
+                )
+            }
+            Self::ProcessSpawn { service, error } => {
+                write!(formatter, "failed to start service '{service}': {error}")
+            }
         }
     }
 }
@@ -34,6 +51,8 @@ impl Error for StartupCoordinatorError {
         match self {
             Self::ConfigurationLoading(error) => Some(error),
             Self::GraphConstruction(error) | Self::StartupOrderCalculation(error) => Some(error),
+            Self::ProcessSpawn { error, .. } => Some(error),
+            Self::UnsupportedServiceType { .. } => None,
         }
     }
 }
@@ -92,6 +111,34 @@ impl StartupCoordinator {
 
     pub(crate) fn configurations(&self) -> &[ServiceConfig] {
         &self.configurations
+    }
+
+    pub(crate) fn start_services(
+        &self,
+    ) -> Result<process::ServiceRegistry, StartupCoordinatorError> {
+        let mut registry = process::initialize_pending_services(&self.configurations);
+
+        for &config_index in &self.startup_order {
+            let service = &self.configurations[config_index];
+
+            if service.supervision.service_type != ServiceType::Simple {
+                return Err(StartupCoordinatorError::UnsupportedServiceType {
+                    service: service.name.clone(),
+                });
+            }
+
+            match process::start_service(service, &mut registry) {
+                Ok(pid) => println!("Starting {} with PID {}", service.name, pid),
+                Err(error) => {
+                    return Err(StartupCoordinatorError::ProcessSpawn {
+                        service: service.name.clone(),
+                        error,
+                    });
+                }
+            }
+        }
+
+        Ok(registry)
     }
 }
 

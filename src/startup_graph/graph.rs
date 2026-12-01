@@ -4,14 +4,12 @@ use crate::config::ServiceConfig;
 
 use super::{RelationshipType, StartupGraphError, StartupNode};
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct StartupGraph {
     pub nodes: Vec<StartupNode>,
     pub ordering: Vec<Vec<usize>>,
 }
 
-#[allow(dead_code)]
 impl StartupGraph {
     pub(crate) fn new(services: &[ServiceConfig]) -> Result<Self, StartupGraphError> {
         let mut lookup = HashMap::with_capacity(services.len());
@@ -108,7 +106,6 @@ impl StartupGraph {
     }
 }
 
-#[allow(dead_code)]
 fn validate_references(
     service: &ServiceConfig,
     relationship: RelationshipType,
@@ -122,7 +119,6 @@ fn validate_references(
     Ok(())
 }
 
-#[allow(dead_code)]
 fn resolve_reference(
     service: &ServiceConfig,
     relationship: RelationshipType,
@@ -139,7 +135,6 @@ fn resolve_reference(
         })
 }
 
-#[allow(dead_code)]
 fn add_edge(ordering: &mut [Vec<usize>], source: usize, target: usize) {
     if !ordering[source].contains(&target) {
         ordering[source].push(target);

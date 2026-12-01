@@ -1,7 +1,6 @@
 use std::{error::Error, fmt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum RelationshipType {
     Requires,
     Wants,
@@ -21,7 +20,6 @@ impl fmt::Display for RelationshipType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum StartupGraphError {
     DuplicateServiceName(String),
     OrderingCycle(Vec<String>),
