@@ -7,4 +7,4 @@ echo "================================"
 echo " Minimal Linux environment booted"
 echo "================================"
 
-exec /bin/my-init
+exec /bin/buginit

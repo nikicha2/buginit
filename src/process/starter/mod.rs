@@ -2,7 +2,7 @@ mod service_starter;
 
 use std::{collections::HashMap, fmt};
 
-use crate::config::{DuplicateServiceNameError, ServiceConfig};
+use crate::config::{ServiceConfig, validation::DuplicateServiceNameError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessExit {
@@ -73,7 +73,7 @@ impl ServiceRegistry {
 pub(crate) fn start_services(
     services: &[ServiceConfig],
 ) -> Result<ServiceRegistry, DuplicateServiceNameError> {
-    crate::config::validate_unique_names(services)?;
+    crate::config::validation::validate_unique_names(services)?;
 
     let mut registry = ServiceRegistry::default();
 
@@ -91,19 +91,19 @@ pub(crate) fn start_services(
                 continue;
             }
 
-            let after_ready = service.after.iter().all(|dependency| {
+            let after_ready = service.startup.after.iter().all(|dependency| {
                 registry
                     .states
                     .get(dependency)
                     .is_some_and(|state| *state != ServiceState::Pending)
             });
 
-            let requires_ready = service
-                .requires
-                .iter()
-                .all(|dependency| registry.states.get(dependency) == Some(&ServiceState::Started));
+            let requires_ready =
+                service.startup.requires.iter().all(|dependency| {
+                    registry.states.get(dependency) == Some(&ServiceState::Started)
+                });
 
-            let requires_failed = service.requires.iter().any(|dependency| {
+            let requires_failed = service.startup.requires.iter().any(|dependency| {
                 matches!(
                     registry.states.get(dependency),
                     None | Some(ServiceState::Failed) | Some(ServiceState::Exited(_))
@@ -188,15 +188,33 @@ pub(crate) fn initialize_services(services: &[ServiceConfig]) -> ServiceRegistry
 
 #[cfg(test)]
 mod tests {
+    use crate::config::{ExecutionConfig, ServiceType, StartupConfig, SupervisionConfig};
+
     use super::*;
 
     fn service(name: &str) -> ServiceConfig {
         ServiceConfig {
             name: name.to_string(),
-            program: "/definitely/not/a/real/program".to_string(),
-            args: vec![],
-            after: vec![],
-            requires: vec![],
+            execution: ExecutionConfig {
+                program: "/definitely/not/a/real/program".to_string(),
+                args: vec![],
+                working_directory: None,
+                environment: vec![],
+                environment_file: vec![],
+            },
+            startup: StartupConfig {
+                requires: vec![],
+                wants: vec![],
+                after: vec![],
+                before: vec![],
+            },
+            supervision: SupervisionConfig {
+                service_type: ServiceType::Simple,
+                restart: None,
+                restart_delay: None,
+                restart_limit: None,
+                on_failure: vec![],
+            },
         }
     }
 

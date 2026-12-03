@@ -1,0 +1,6 @@
+[Unit]
+Requires=worker
+After=worker
+
+[Service]
+ExecStart=/bin/busybox echo application-service-started

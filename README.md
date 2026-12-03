@@ -1,4 +1,8 @@
-# init-system-diploma
+# Buginit
+
+## Documentation
+
+- [Service Configuration](docs/service-configuration.md) — supported configuration options, their syntax, validation rules, and implementation status.
 
 ## QEMU Testing
 
