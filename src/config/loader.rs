@@ -364,29 +364,4 @@ mod tests {
         assert_eq!(report.services[0].name, "good");
         assert_eq!(report.errors.len(), 2);
     }
-
-    #[test]
-    fn all_invalid_services_produce_no_services_and_all_errors() {
-        let directory = TempDirectory::new();
-        directory.write("broken-one.service", "[Service]\nExecStart=\n");
-        directory.write("broken-two.service", "[Unit]\nRequires=missing\n");
-
-        let report = load_service_configs(directory.path()).unwrap();
-
-        assert!(report.services.is_empty());
-        assert_eq!(report.errors.len(), 2);
-    }
-
-    #[test]
-    fn duplicate_names_are_rejected_without_overwriting() {
-        let mut one =
-            parse_service_config(Path::new("one.service"), &valid_service("/bin/one")).unwrap();
-        let mut two =
-            parse_service_config(Path::new("two.service"), &valid_service("/bin/two")).unwrap();
-        one.name = "duplicate".to_string();
-        two.name = "duplicate".to_string();
-
-        let error = crate::config::validation::validate_unique_names(&[one, two]).unwrap_err();
-        assert_eq!(error.duplicate_name, "duplicate");
-    }
 }

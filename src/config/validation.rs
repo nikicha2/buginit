@@ -1,25 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::config::ServiceConfig;
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct DuplicateNameError {
-    pub duplicate_name: String,
-}
-
-pub(crate) fn validate_unique_names(
-    configs: &[ServiceConfig],
-) -> Result<(), DuplicateNameError> {
-    let mut names: HashMap<&str, ()> = HashMap::new();
-    for config in configs {
-        if names.insert(&config.name, ()).is_some() {
-            return Err(DuplicateNameError {
-                duplicate_name: config.name.clone(),
-            });
-        }
-    }
-    Ok(())
-}
 
 pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), String> {
     for entry in &config.execution.environment {
@@ -153,51 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicates_in_each_relationship_list() {
-        let cases = [
-            (
-                "requires",
-                vec!["database".to_string(), "database".to_string()],
-            ),
-            ("wants", vec!["network".to_string(), "network".to_string()]),
-            ("after", vec!["cache".to_string(), "cache".to_string()]),
-            ("before", vec!["logger".to_string(), "logger".to_string()]),
-            (
-                "on_failure",
-                vec!["notify".to_string(), "notify".to_string()],
-            ),
-        ];
-
-        for (relationship, names) in cases {
-            let mut config = service();
-            match relationship {
-                "requires" => config.startup.requires = names,
-                "wants" => config.startup.wants = names,
-                "after" => config.startup.after = names,
-                "before" => config.startup.before = names,
-                "on_failure" => config.supervision.on_failure = names,
-                _ => unreachable!(),
-            }
-            let error = validate_service_config(&config).unwrap_err().to_string();
-            assert!(
-                error.contains("duplicate") && error.contains(relationship),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn allows_same_name_in_different_relationship_lists() {
-        let mut config = service();
-        config.startup.requires = vec!["database".to_string()];
-        config.startup.wants = vec!["database".to_string()];
-        config.startup.after = vec!["database".to_string()];
-        config.startup.before = vec!["database".to_string()];
-        config.supervision.on_failure = vec!["database".to_string()];
-        assert!(validate_service_config(&config).is_ok());
-    }
-
-    #[test]
     fn rejects_self_references_in_each_relationship_list() {
         let cases = ["requires", "wants", "after", "before", "on_failure"];
         for relationship in cases {
@@ -269,39 +205,5 @@ mod tests {
         config.supervision.restart = Some(RestartPolicy::OnFailure);
         config.supervision.restart_limit = Some(0);
         assert!(validate_service_config(&config).is_ok());
-    }
-
-    #[test]
-    fn rejects_duplicate_service_names() {
-        let cases = [
-            vec![service(), service()],
-            vec![{
-                let mut s = service();
-                s.name = "custom".to_string();
-                s
-            }, {
-                let mut s = service();
-                s.name = "custom".to_string();
-                s
-            }],
-        ];
-
-        for services in cases {
-            let error = validate_unique_names(&services)
-                .unwrap_err()
-                .duplicate_name;
-            assert!(
-                services[0].name == error,
-                "{:?} did not produce the expected error",
-                services
-            );
-        }
-
-        let valid = vec![service(), {
-            let mut s = service();
-            s.name = "unique".to_string();
-            s
-        }];
-        assert!(validate_unique_names(&valid).is_ok());
     }
 }

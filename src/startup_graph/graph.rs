@@ -141,14 +141,6 @@ fn add_edge(ordering: &mut [Vec<usize>], source: usize, target: usize) {
     }
 }
 
-impl TryFrom<&[ServiceConfig]> for StartupGraph {
-    type Error = StartupGraphError;
-
-    fn try_from(services: &[ServiceConfig]) -> Result<Self, Self::Error> {
-        Self::new(services)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::config::{ExecutionConfig, ServiceType, StartupConfig, SupervisionConfig};

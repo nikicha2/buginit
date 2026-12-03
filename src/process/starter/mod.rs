@@ -51,16 +51,16 @@ impl ServiceRegistry {
         &self.states
     }
 
-    pub(crate) fn state(&self, service_name: &str) -> Option<ServiceState> {
-        self.states.get(service_name).copied()
-    }
-
     pub(crate) fn is_pending(&self, service_name: &str) -> bool {
-        self.state(service_name) == Some(ServiceState::Pending)
+        self.states
+            .get(service_name)
+            .is_some_and(|state| *state == ServiceState::Pending)
     }
 
     pub(crate) fn is_ready(&self, service_name: &str) -> bool {
-        self.state(service_name) == Some(ServiceState::Ready)
+        self.states
+            .get(service_name)
+            .is_some_and(|state| *state == ServiceState::Ready)
     }
 
     pub(crate) fn mark_failed(&mut self, service_name: &str) {

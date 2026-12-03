@@ -11,18 +11,23 @@ use crate::startup_graph::{StartupGraph, StartupGraphError};
 
 #[derive(Debug)]
 pub(crate) enum StartupCoordinatorError {
+    #[allow(dead_code)]
     ConfigurationLoading(ConfigError),
     GraphConstruction(StartupGraphError),
     StartupOrderCalculation(StartupGraphError),
-    UnsupportedServiceType { service: String },
-    DependencyCycle { cycle: Vec<String> },
+    UnsupportedServiceType {
+        service: String,
+    },
+    DependencyCycle {
+        cycle: Vec<String>,
+    },
 }
 
 impl fmt::Display for StartupCoordinatorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ConfigurationLoading(error) => {
-                write!(formatter, "failed to load service configurations: {error}")
+                write!(formatter, "failed to load configuration: {error}")
             }
             Self::GraphConstruction(error) => {
                 write!(formatter, "failed to construct startup graph: {error}")
@@ -57,10 +62,10 @@ impl Error for StartupCoordinatorError {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct StartupCoordinator {
     configurations: Vec<ServiceConfig>,
+    #[allow(dead_code)]
     graph: StartupGraph,
     startup_order: Vec<usize>,
 }
@@ -326,12 +331,10 @@ mod tests {
 
     #[test]
     fn propagates_configuration_loading_errors() {
-        let directory =
-            temp_directory(Some(("broken.service".to_string(), vec![0xff, 0xfe, 0xfd])));
+        let directory = temp_directory(None).join("missing");
 
         let error = StartupCoordinator::prepare_from_directory(&directory).unwrap_err();
 
-        let _ = fs::remove_dir_all(directory);
         assert!(matches!(
             error,
             StartupCoordinatorError::ConfigurationLoading(ConfigError::Io(_))
