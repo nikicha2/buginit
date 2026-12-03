@@ -364,4 +364,30 @@ mod tests {
         assert_eq!(report.services[0].name, "good");
         assert_eq!(report.errors.len(), 2);
     }
+
+    #[test]
+    fn contradictory_ordering_rejects_only_invalid_service() {
+        let directory = TempDirectory::new();
+        directory.write("good.service", &valid_service("/bin/good"));
+        directory.write(
+            "contradictory.service",
+            "[Unit]\nAfter=base\nBefore=base\n[Service]\nExecStart=/bin/bad\n",
+        );
+
+        let report = load_service_configs(directory.path()).unwrap();
+
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "good");
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            report.errors[0]
+                .to_string()
+                .contains("contradictory ordering")
+        );
+        assert!(
+            report.errors[0]
+                .to_string()
+                .contains("contradictory.service")
+        );
+    }
 }

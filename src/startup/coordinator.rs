@@ -884,4 +884,31 @@ mod tests {
         assert_eq!(registry.states()["alpha"], process::ServiceState::Failed);
         assert_eq!(registry.states()["beta"], process::ServiceState::Failed);
     }
+
+    #[test]
+    fn contradictory_ordering_service_does_not_block_independent_service() {
+        let directory = temp_directory(None);
+        fs::write(
+            directory.join("contradictory.service"),
+            "[Unit]\nAfter=base\nBefore=base\n[Service]\nExecStart=/bin/bad\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join("good.service"),
+            "[Service]\nExecStart=/bin/good\n",
+        )
+        .unwrap();
+
+        let coordinator = StartupCoordinator::new(&directory).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(610))
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(directory);
+        assert_eq!(attempts, vec!["good"]);
+        assert_eq!(registry.states()["good"], process::ServiceState::Ready);
+    }
 }

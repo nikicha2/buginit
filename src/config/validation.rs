@@ -34,6 +34,8 @@ pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), Stri
     validate_relationship(config, "before", &config.startup.before)?;
     validate_relationship(config, "on_failure", &config.supervision.on_failure)?;
 
+    validate_contradictory_ordering(config)?;
+
     if config.supervision.restart.is_none() {
         if config.supervision.restart_delay.is_some() {
             return Err(format!(
@@ -72,6 +74,24 @@ fn validate_relationship(
                 config.name
             ));
         }
+    }
+
+    Ok(())
+}
+
+fn validate_contradictory_ordering(config: &ServiceConfig) -> Result<(), String> {
+    let after = config.startup.after.iter().collect::<HashSet<_>>();
+
+    if let Some(referenced_name) = config
+        .startup
+        .before
+        .iter()
+        .find(|referenced_name| after.contains(*referenced_name))
+    {
+        return Err(format!(
+            "service '{}' contains contradictory ordering: '{}' is listed in both After and Before",
+            config.name, referenced_name
+        ));
     }
 
     Ok(())
@@ -204,6 +224,51 @@ mod tests {
 
         config.supervision.restart = Some(RestartPolicy::OnFailure);
         config.supervision.restart_limit = Some(0);
+        assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn rejects_contradictory_ordering() {
+        let mut config = service();
+        config.startup.after = vec!["database".to_string()];
+        config.startup.before = vec!["database".to_string()];
+        let error = validate_service_config(&config).unwrap_err().to_string();
+        assert!(error.contains("contains contradictory ordering"), "{error}");
+    }
+
+    #[test]
+    fn rejects_service_in_both_after_and_before() {
+        let mut config = service();
+        config.startup.after = vec!["base".to_string(), "cache".to_string()];
+        config.startup.before = vec!["logger".to_string(), "base".to_string()];
+
+        let error = validate_service_config(&config).unwrap_err();
+
+        assert!(error.contains("contradictory ordering"));
+        assert!(error.contains("base"));
+        assert!(error.contains("After"));
+        assert!(error.contains("Before"));
+    }
+
+    #[test]
+    fn accepts_after_only() {
+        let mut config = service();
+        config.startup.after = vec!["base".to_string()];
+        assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn accepts_before_only() {
+        let mut config = service();
+        config.startup.before = vec!["base".to_string()];
+        assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn accepts_different_after_and_before_services() {
+        let mut config = service();
+        config.startup.after = vec!["base".to_string(), "cache".to_string()];
+        config.startup.before = vec!["logger".to_string(), "metrics".to_string()];
         assert!(validate_service_config(&config).is_ok());
     }
 }

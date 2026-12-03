@@ -846,6 +846,10 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
                 "[Service]\nExecStart=/bin/true\nRestartLimit=0\n",
                 "restart_limit",
             ),
+            (
+                "[Unit]\nAfter=base cache\nBefore=logger base\n[Service]\nExecStart=/bin/true\n",
+                "contradictory ordering",
+            ),
         ];
 
         for (contents, expected) in cases {
