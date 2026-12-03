@@ -1,6 +1,25 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::ServiceConfig;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DuplicateNameError {
+    pub duplicate_name: String,
+}
+
+pub(crate) fn validate_unique_names(
+    configs: &[ServiceConfig],
+) -> Result<(), DuplicateNameError> {
+    let mut names: HashMap<&str, ()> = HashMap::new();
+    for config in configs {
+        if names.insert(&config.name, ()).is_some() {
+            return Err(DuplicateNameError {
+                duplicate_name: config.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), String> {
     for entry in &config.execution.environment {
@@ -250,5 +269,39 @@ mod tests {
         config.supervision.restart = Some(RestartPolicy::OnFailure);
         config.supervision.restart_limit = Some(0);
         assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_service_names() {
+        let cases = [
+            vec![service(), service()],
+            vec![{
+                let mut s = service();
+                s.name = "custom".to_string();
+                s
+            }, {
+                let mut s = service();
+                s.name = "custom".to_string();
+                s
+            }],
+        ];
+
+        for services in cases {
+            let error = validate_unique_names(&services)
+                .unwrap_err()
+                .duplicate_name;
+            assert!(
+                services[0].name == error,
+                "{:?} did not produce the expected error",
+                services
+            );
+        }
+
+        let valid = vec![service(), {
+            let mut s = service();
+            s.name = "unique".to_string();
+            s
+        }];
+        assert!(validate_unique_names(&valid).is_ok());
     }
 }

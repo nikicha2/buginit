@@ -74,9 +74,13 @@ impl StartupCoordinator {
     pub(crate) fn prepare_from_directory(
         directory: &Path,
     ) -> Result<Self, StartupCoordinatorError> {
-        let configurations = load_service_configs(directory)
+        let report = load_service_configs(directory)
             .map_err(StartupCoordinatorError::ConfigurationLoading)?;
-        Self::prepare_from_configs(&configurations)
+
+        // Per-file parse, validation, read, and duplicate-name failures are
+        // partial-load errors. The valid subset can still be started by the
+        // graph coordinator.
+        Self::prepare_from_configs(&report.services)
     }
 
     pub(crate) fn prepare(

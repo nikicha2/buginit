@@ -5,6 +5,7 @@ pub enum ConfigError {
     Io(std::io::Error),
     Parse { path: PathBuf, message: String },
     Validation { path: PathBuf, message: String },
+    DuplicateServiceName { path: PathBuf, name: String },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -17,6 +18,12 @@ impl std::fmt::Display for ConfigError {
             Self::Validation { path, message } => write!(
                 f,
                 "Configuration validation error in {}: {message}",
+                path.display()
+            ),
+            Self::DuplicateServiceName { path, name } => write!(
+                f,
+                "Duplicate service name '{}' found in configuration file: {}",
+                name,
                 path.display()
             ),
         }

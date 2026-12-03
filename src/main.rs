@@ -7,15 +7,55 @@ mod startup_graph;
 
 use std::sync::mpsc;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let coordinator = startup::StartupCoordinator::new(std::path::Path::new(
+fn keep_pid1_alive() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn main() {
+    let report = match config::loader::load_service_configs(std::path::Path::new(
         config::loader::DEFAULT_CONFIG_DIRECTORY,
-    ))?;
+    )) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!(
+                "Buginit configuration error: failed to load service configurations from {}: {error}",
+                config::loader::DEFAULT_CONFIG_DIRECTORY
+            );
+            keep_pid1_alive();
+        }
+    };
+
+    for error in &report.errors {
+        eprintln!("Buginit configuration error: {error}");
+    }
+
+    let coordinator = match startup::StartupCoordinator::prepare(&report.services) {
+        Ok(coordinator) => coordinator,
+        Err(error) => {
+            eprintln!("Buginit startup error: {error}");
+            keep_pid1_alive();
+        }
+    };
+
     let (tx, rx) = mpsc::channel();
 
-    let (reaper_handle, reaper_thread) = process::start_child_reaper(tx.clone())?;
+    let (reaper_handle, reaper_thread) = match process::start_child_reaper(tx.clone()) {
+        Ok(reaper) => reaper,
+        Err(error) => {
+            eprintln!("Buginit process error: failed to start the child reaper: {error}");
+            keep_pid1_alive();
+        }
+    };
 
-    let mut registry = coordinator.start_services()?;
+    let mut registry = match coordinator.start_services() {
+        Ok(registry) => registry,
+        Err(error) => {
+            eprintln!("Buginit startup error: {error}");
+            keep_pid1_alive();
+        }
+    };
 
     println!("Service states: {:?}", registry.states());
 
@@ -24,7 +64,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop::run(rx, &mut registry);
 
     reaper_handle.close();
-    reaper_thread.join().expect("Reaper thread panicked");
+    if let Err(error) = reaper_thread.join() {
+        eprintln!("Buginit process error: child reaper thread panicked: {error:?}");
+    }
 
-    Ok(())
+    keep_pid1_alive();
 }

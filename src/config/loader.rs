@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,14 +8,41 @@ use crate::config::{ConfigError, ServiceConfig};
 
 pub(crate) const DEFAULT_CONFIG_DIRECTORY: &str = "/etc/buginit/";
 
+#[derive(Debug)]
+pub(crate) struct ConfigLoadError {
+    pub path: PathBuf,
+    pub error: ConfigError,
+}
+
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.path.display(), self.error)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ConfigLoadReport {
+    pub services: Vec<ServiceConfig>,
+    pub errors: Vec<ConfigLoadError>,
+}
+
 /// Discover, read, and parse service configuration files in `directory`.
 ///
 /// The scan is intentionally non-recursive. Only regular files with an exact
-/// `.service` extension are considered.
-pub(crate) fn load_service_configs(directory: &Path) -> Result<Vec<ServiceConfig>, ConfigError> {
+/// `.service` extension are considered. Directory-level failures are returned;
+/// failures associated with one service file are included in the report.
+pub(crate) fn load_service_configs(directory: &Path) -> Result<ConfigLoadReport, ConfigError> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ConfigError::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "configuration directory {} does not exist: {error}",
+                    directory.display()
+                ),
+            )));
+        }
         Err(error) => {
             return Err(ConfigError::Io(io::Error::new(
                 error.kind(),
@@ -57,19 +85,50 @@ pub(crate) fn load_service_configs(directory: &Path) -> Result<Vec<ServiceConfig
 
     paths.sort();
 
-    let mut configs = Vec::with_capacity(paths.len());
-    for path in paths {
-        let contents = fs::read_to_string(&path).map_err(|error| {
-            ConfigError::Io(io::Error::new(
-                error.kind(),
-                format!("failed to read service file {}: {error}", path.display()),
-            ))
-        })?;
+    let mut report = ConfigLoadReport::default();
+    let mut parsed: Vec<(PathBuf, ServiceConfig)> = Vec::new();
 
-        configs.push(parse_service_config(&path, &contents)?);
+    for path in paths {
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) => {
+                report.errors.push(ConfigLoadError {
+                    path: path.clone(),
+                    error: ConfigError::Io(io::Error::new(
+                        error.kind(),
+                        format!("failed to read service file {}: {error}", path.display()),
+                    )),
+                });
+                continue;
+            }
+        };
+
+        match parse_service_config(&path, &contents) {
+            Ok(config) => parsed.push((path, config)),
+            Err(error) => report.errors.push(ConfigLoadError { path, error }),
+        }
     }
 
-    Ok(configs)
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for (_, config) in &parsed {
+        *name_counts.entry(config.name.clone()).or_default() += 1;
+    }
+
+    for (path, config) in parsed {
+        if name_counts.get(&config.name).copied().unwrap_or(0) > 1 {
+            report.errors.push(ConfigLoadError {
+                path: path.clone(),
+                error: ConfigError::DuplicateServiceName {
+                    path,
+                    name: config.name,
+                },
+            });
+        } else {
+            report.services.push(config);
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -120,11 +179,11 @@ mod tests {
         let directory = TempDirectory::new();
         directory.write("database.service", &valid_service("/bin/database"));
 
-        let configs = load_service_configs(directory.path()).unwrap();
+        let report = load_service_configs(directory.path()).unwrap();
 
-        assert_eq!(configs.len(), 1);
-        assert_eq!(configs[0].name, "database");
-        assert_eq!(configs[0].execution.program, "/bin/database");
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "database");
+        assert_eq!(report.services[0].execution.program, "/bin/database");
     }
 
     #[test]
@@ -133,10 +192,11 @@ mod tests {
         directory.write("zeta.service", &valid_service("/bin/zeta"));
         directory.write("alpha.service", &valid_service("/bin/alpha"));
 
-        let configs = load_service_configs(directory.path()).unwrap();
+        let report = load_service_configs(directory.path()).unwrap();
 
         assert_eq!(
-            configs
+            report
+                .services
                 .iter()
                 .map(|config| config.name.as_str())
                 .collect::<Vec<_>>(),
@@ -150,7 +210,10 @@ mod tests {
         directory.write("ignored.conf", "not a service file");
         directory.write("ignored.service.backup", &valid_service("/bin/no"));
 
-        assert!(load_service_configs(directory.path()).unwrap().is_empty());
+        let report = load_service_configs(directory.path()).unwrap();
+
+        assert!(report.services.is_empty());
+        assert!(report.errors.is_empty());
     }
 
     #[test]
@@ -165,25 +228,32 @@ mod tests {
         )
         .unwrap();
 
-        let configs = load_service_configs(directory.path()).unwrap();
+        let report = load_service_configs(directory.path()).unwrap();
 
-        assert_eq!(configs.len(), 1);
-        assert_eq!(configs[0].name, "nested");
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "nested");
     }
 
     #[test]
-    fn returns_empty_vector_for_empty_directory() {
+    fn returns_empty_report_for_empty_directory() {
         let directory = TempDirectory::new();
 
-        assert!(load_service_configs(directory.path()).unwrap().is_empty());
+        assert!(
+            load_service_configs(directory.path())
+                .unwrap()
+                .services
+                .is_empty()
+        );
     }
 
     #[test]
-    fn returns_empty_vector_when_directory_does_not_exist() {
+    fn returns_empty_report_when_directory_does_not_exist() {
         let directory = TempDirectory::new();
         let missing = directory.path().join("missing");
 
-        assert!(load_service_configs(&missing).unwrap().is_empty());
+        let error = load_service_configs(&missing).unwrap_err();
+        assert!(matches!(error, ConfigError::Io(_)));
+        assert!(error.to_string().contains("does not exist"));
     }
 
     #[test]
@@ -191,10 +261,11 @@ mod tests {
         let directory = TempDirectory::new();
         directory.write("broken.service", "[Service]\nExecStart=\n");
 
-        let error = load_service_configs(directory.path()).unwrap_err();
+        let report = load_service_configs(directory.path()).unwrap();
 
-        assert!(matches!(error, ConfigError::Parse { .. }));
-        assert!(error.to_string().contains("broken.service"));
+        assert!(report.services.is_empty());
+        assert!(matches!(report.errors[0].error, ConfigError::Parse { .. }));
+        assert!(report.errors[0].to_string().contains("broken.service"));
     }
 
     #[test]
@@ -218,10 +289,10 @@ mod tests {
         let directory = TempDirectory::new();
         fs::write(directory.path().join("invalid.service"), [0xff, 0xfe, 0xfd]).unwrap();
 
-        let error = load_service_configs(directory.path()).unwrap_err();
+        let report = load_service_configs(directory.path()).unwrap();
 
-        assert!(matches!(error, ConfigError::Io(_)));
-        assert!(error.to_string().contains("invalid.service"));
+        assert!(report.services.is_empty());
+        assert!(matches!(report.errors[0].error, ConfigError::Io(_)));
     }
 
     #[test]
@@ -232,11 +303,19 @@ mod tests {
             "[Service]\nExecStart=/bin/true\nEnvironment=9BAD=value\n",
         );
 
-        let error = load_service_configs(directory.path()).unwrap_err();
+        let report = load_service_configs(directory.path()).unwrap();
 
-        assert!(matches!(error, ConfigError::Validation { .. }));
-        assert!(error.to_string().contains("invalid.service"));
-        assert!(error.to_string().contains("invalid variable name"));
+        assert!(report.services.is_empty());
+        assert!(matches!(
+            report.errors[0].error,
+            ConfigError::Validation { .. }
+        ));
+        assert!(report.errors[0].to_string().contains("invalid.service"));
+        assert!(
+            report.errors[0]
+                .to_string()
+                .contains("invalid variable name")
+        );
     }
 
     #[cfg(unix)]
@@ -252,9 +331,62 @@ mod tests {
         )
         .unwrap();
 
-        let configs = load_service_configs(directory.path()).unwrap();
+        let report = load_service_configs(directory.path()).unwrap();
 
-        assert_eq!(configs.len(), 1);
-        assert_eq!(configs[0].name, "target");
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "target");
+    }
+
+    #[test]
+    fn loads_valid_services_alongside_one_invalid_service() {
+        let directory = TempDirectory::new();
+        directory.write("good.service", &valid_service("/bin/good"));
+        directory.write("broken.service", "[Service]\nExecStart=\n");
+
+        let report = load_service_configs(directory.path()).unwrap();
+
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "good");
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].to_string().contains("broken.service"));
+    }
+
+    #[test]
+    fn loads_valid_service_alongside_multiple_invalid_services() {
+        let directory = TempDirectory::new();
+        directory.write("good.service", &valid_service("/bin/good"));
+        directory.write("broken-one.service", "[Service]\nExecStart=\n");
+        directory.write("broken-two.service", "[Unit]\nRequires=missing\n");
+
+        let report = load_service_configs(directory.path()).unwrap();
+
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "good");
+        assert_eq!(report.errors.len(), 2);
+    }
+
+    #[test]
+    fn all_invalid_services_produce_no_services_and_all_errors() {
+        let directory = TempDirectory::new();
+        directory.write("broken-one.service", "[Service]\nExecStart=\n");
+        directory.write("broken-two.service", "[Unit]\nRequires=missing\n");
+
+        let report = load_service_configs(directory.path()).unwrap();
+
+        assert!(report.services.is_empty());
+        assert_eq!(report.errors.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected_without_overwriting() {
+        let mut one =
+            parse_service_config(Path::new("one.service"), &valid_service("/bin/one")).unwrap();
+        let mut two =
+            parse_service_config(Path::new("two.service"), &valid_service("/bin/two")).unwrap();
+        one.name = "duplicate".to_string();
+        two.name = "duplicate".to_string();
+
+        let error = crate::config::validation::validate_unique_names(&[one, two]).unwrap_err();
+        assert_eq!(error.duplicate_name, "duplicate");
     }
 }
