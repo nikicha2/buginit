@@ -92,17 +92,94 @@ impl StartupGraph {
         }
 
         if order.len() != self.nodes.len() {
-            let mut remaining = Vec::new();
-            for (index, degree) in indegree.iter().enumerate() {
-                if *degree > 0 {
-                    remaining.push(self.nodes[index].name.clone());
-                }
-            }
-            remaining.sort();
-            return Err(StartupGraphError::OrderingCycle(remaining));
+            let cycle_members = self.strongly_connected_cycle_members();
+            return Err(StartupGraphError::OrderingCycle(cycle_members));
         }
 
         Ok(order)
+    }
+
+    pub(crate) fn startup_order_excluding(&self, excluded: &BTreeSet<usize>) -> Vec<usize> {
+        let mut indegree = vec![0usize; self.nodes.len()];
+
+        for (source, neighbors) in self.ordering.iter().enumerate() {
+            if excluded.contains(&source) {
+                continue;
+            }
+            for &neighbor in neighbors {
+                if neighbor < indegree.len() && !excluded.contains(&neighbor) {
+                    indegree[neighbor] += 1;
+                }
+            }
+        }
+
+        let mut eligible = BTreeSet::new();
+        for (index, degree) in indegree.iter().enumerate() {
+            if !excluded.contains(&index) && *degree == 0 {
+                eligible.insert(index);
+            }
+        }
+
+        let mut order = Vec::with_capacity(self.nodes.len().saturating_sub(excluded.len()));
+        while let Some(index) = eligible.pop_first() {
+            order.push(index);
+
+            for &neighbor in &self.ordering[index] {
+                if neighbor >= indegree.len() || excluded.contains(&neighbor) {
+                    continue;
+                }
+
+                indegree[neighbor] -= 1;
+                if indegree[neighbor] == 0 {
+                    eligible.insert(neighbor);
+                }
+            }
+        }
+
+        order
+    }
+
+    fn strongly_connected_cycle_members(&self) -> Vec<String> {
+        fn path_exists(start: usize, target: usize, ordering: &[Vec<usize>]) -> bool {
+            if start == target {
+                return true;
+            }
+
+            let mut visited = vec![false; ordering.len()];
+            let mut stack = vec![start];
+
+            while let Some(node) = stack.pop() {
+                if visited[node] {
+                    continue;
+                }
+                visited[node] = true;
+
+                for &neighbor in &ordering[node] {
+                    if neighbor == target {
+                        return true;
+                    }
+                    if neighbor < ordering.len() && !visited[neighbor] {
+                        stack.push(neighbor);
+                    }
+                }
+            }
+
+            false
+        }
+
+        let mut names = Vec::new();
+
+        for node in 0..self.nodes.len() {
+            if self.ordering[node]
+                .iter()
+                .any(|&neighbor| path_exists(neighbor, node, &self.ordering))
+            {
+                names.push(self.nodes[node].name.clone());
+            }
+        }
+
+        names.sort();
+        names
     }
 }
 
@@ -493,6 +570,33 @@ mod tests {
         let order = graph.startup_order().unwrap();
 
         assert_every_edge_precedes_target(&graph, &order);
+    }
+
+    #[test]
+    fn downstream_node_is_not_reported_as_cycle_member() {
+        let graph = StartupGraph {
+            nodes: vec![
+                StartupNode {
+                    name: "a".to_string(),
+                    config: StartupConfig::default(),
+                },
+                StartupNode {
+                    name: "b".to_string(),
+                    config: StartupConfig::default(),
+                },
+                StartupNode {
+                    name: "downstream".to_string(),
+                    config: StartupConfig::default(),
+                },
+            ],
+            ordering: vec![vec![1], vec![0, 2], vec![]],
+        };
+
+        assert!(matches!(
+            graph.startup_order(),
+            Err(StartupGraphError::OrderingCycle(names))
+                if names == vec!["a", "b"]
+        ));
     }
 
     #[test]
