@@ -239,9 +239,12 @@ impl StartupCoordinator {
             });
         }
 
-        let result = spawn(service, registry);
-        if let Ok(pid) = result {
-            println!("Starting {} with PID {}", service.name, pid);
+        match spawn(service, registry) {
+            Ok(pid) => println!("Starting {} with PID {}", service.name, pid),
+            Err(error) => eprintln!(
+                "Buginit process error: failed to spawn service '{}' executable '{}': {error}",
+                service.name, service.execution.program
+            ),
         }
 
         Ok(())
@@ -642,5 +645,39 @@ mod tests {
         assert_eq!(coordinator.configurations().len(), 1);
         assert_eq!(coordinator.configurations()[0].name, "database");
         assert_eq!(coordinator.startup_order(), &[0]);
+    }
+
+    #[test]
+    fn spawn_failure_is_failed_without_aborting_unrelated_services() {
+        let configurations = vec![
+            relationship_service("missing", &[], &[], &[], &[]),
+            relationship_service("healthy", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |service| {
+                if service.name == "missing" {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "executable not found"))
+                } else {
+                    Ok(900)
+                }
+            })
+        })
+        .unwrap();
+
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.contains(&"missing".to_string()));
+        assert!(attempts.contains(&"healthy".to_string()));
+        assert_eq!(
+            registry.states()["missing"],
+            process::ServiceState::Failed
+        );
+        assert_eq!(
+            registry.states()["healthy"],
+            process::ServiceState::Ready
+        );
     }
 }

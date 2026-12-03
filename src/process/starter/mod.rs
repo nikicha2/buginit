@@ -294,4 +294,16 @@ mod tests {
             ProcessExit::Signaled(libc::SIGTERM)
         );
     }
+
+    #[test]
+    fn real_spawn_failure_reports_not_found_and_transitions_to_failed() {
+        let mut service = service("worker");
+        service.execution.program = "/definitely/not/a/real/executable".to_string();
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+
+        let error = start_service(&service, &mut registry).unwrap_err();
+
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
 }
