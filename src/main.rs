@@ -12,10 +12,10 @@ fn keep_pid1_alive() -> ! {
 }
 
 fn main() {
-    let services = match config::loader::load_service_configs(std::path::Path::new(
+    let report = match config::loader::load_service_configs(std::path::Path::new(
         config::loader::DEFAULT_CONFIG_DIRECTORY,
     )) {
-        Ok(services) => services,
+        Ok(report) => report,
         Err(error) => {
             eprintln!(
                 "Buginit configuration error: failed to load service configurations from {}: {error}",
@@ -24,6 +24,10 @@ fn main() {
             keep_pid1_alive();
         }
     };
+
+    for error in &report.errors {
+        eprintln!("Buginit configuration error: {error}");
+    }
 
     let (tx, rx) = mpsc::channel();
 
@@ -35,7 +39,7 @@ fn main() {
         }
     };
 
-    let mut registry = process::initialize_services(&services);
+    let mut registry = process::initialize_services(&report.services);
 
     println!("Service states: {:?}", registry.states());
 

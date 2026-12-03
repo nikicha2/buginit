@@ -615,11 +615,7 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
 
     #[test]
     fn preserves_escaped_trailing_whitespace_in_exec_arguments() {
-        let config = parse(
-            "demo.service",
-            "[Service]\nExecStart=/bin/echo hello\\ \n",
-        )
-        .unwrap();
+        let config = parse("demo.service", "[Service]\nExecStart=/bin/echo hello\\ \n").unwrap();
 
         assert_eq!(config.execution.args, vec!["hello "]);
     }
@@ -847,7 +843,11 @@ fn trim_exec_start_value(value: &str) -> &str {
             break;
         }
 
-        let backslashes = value[..start].chars().rev().take_while(|&c| c == '\\').count();
+        let backslashes = value[..start]
+            .chars()
+            .rev()
+            .take_while(|&c| c == '\\')
+            .count();
         if backslashes % 2 == 1 {
             break;
         }
