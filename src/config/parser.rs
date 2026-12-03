@@ -98,7 +98,11 @@ pub(crate) fn parse_service_config(
             }
         };
         let key = key.trim();
-        let value = value.trim();
+        let value = if key == "ExecStart" {
+            trim_exec_start_value(value)
+        } else {
+            value.trim()
+        };
 
         if key.is_empty() {
             return parse_error(
@@ -610,6 +614,17 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
     }
 
     #[test]
+    fn preserves_escaped_trailing_whitespace_in_exec_arguments() {
+        let config = parse(
+            "demo.service",
+            "[Service]\nExecStart=/bin/echo hello\\ \n",
+        )
+        .unwrap();
+
+        assert_eq!(config.execution.args, vec!["hello "]);
+    }
+
+    #[test]
     fn parses_duration_units_and_zero_limit() {
         let config = parse(
             "timer.service",
@@ -820,4 +835,25 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
             );
         }
     }
+}
+
+fn trim_exec_start_value(value: &str) -> &str {
+    let value = value.trim_start();
+    let mut end = value.len();
+
+    while end > 0 {
+        let (start, character) = value[..end].char_indices().next_back().unwrap();
+        if !character.is_whitespace() {
+            break;
+        }
+
+        let backslashes = value[..start].chars().rev().take_while(|&c| c == '\\').count();
+        if backslashes % 2 == 1 {
+            break;
+        }
+
+        end = start;
+    }
+
+    &value[..end]
 }

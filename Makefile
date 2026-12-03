@@ -1,12 +1,14 @@
 .PHONY: build install initramfs run clean
 
+SERVICE_FILES := $(wildcard qemu/rootfs/etc/buginit/*.service)
+
 build:
 	cargo build --release --target x86_64-unknown-linux-musl
 
 install: build
 	cp target/x86_64-unknown-linux-musl/release/buginit qemu/rootfs/bin/buginit
 
-initramfs: install
+initramfs: install $(SERVICE_FILES)
 	./qemu/build-initramfs.sh
 
 run: initramfs
