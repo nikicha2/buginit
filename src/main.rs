@@ -34,7 +34,18 @@ fn main() {
     let coordinator = match startup::StartupCoordinator::prepare(&report.services) {
         Ok(coordinator) => coordinator,
         Err(error) => {
-            eprintln!("Buginit startup error: {error}");
+            if matches!(
+                error,
+                startup::StartupCoordinatorError::GraphConstruction(_)
+            ) {
+                eprintln!("Buginit fatal startup graph error: {error}");
+                eprintln!("No services were started and service states are unavailable.");
+            } else {
+                eprintln!("Buginit fatal startup error: {error}");
+                eprintln!("No service states will be reported. PID 1 will remain alive.");
+                keep_pid1_alive();
+            }
+            eprintln!("PID 1 will remain alive.");
             keep_pid1_alive();
         }
     };
@@ -52,7 +63,8 @@ fn main() {
     let mut registry = match coordinator.start_services() {
         Ok(registry) => registry,
         Err(error) => {
-            eprintln!("Buginit startup error: {error}");
+            eprintln!("Buginit fatal startup error: {error}");
+            eprintln!("No service states will be reported. PID 1 will remain alive.");
             keep_pid1_alive();
         }
     };

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -64,10 +64,13 @@ impl Error for StartupCoordinatorError {
 
 #[derive(Debug)]
 pub(crate) struct StartupCoordinator {
+    all_configurations: Vec<ServiceConfig>,
     configurations: Vec<ServiceConfig>,
     #[allow(dead_code)]
     graph: StartupGraph,
     startup_order: Vec<usize>,
+    invalid_service_names: Vec<String>,
+    invalid_reasons: Vec<StartupGraphError>,
     ordering_cycle_members: Vec<String>,
 }
 
@@ -98,7 +101,61 @@ impl StartupCoordinator {
     pub(crate) fn prepare_from_configs(
         configurations: &[ServiceConfig],
     ) -> Result<Self, StartupCoordinatorError> {
-        let graph = StartupGraph::new(configurations)
+        let invalid_reasons = StartupGraph::missing_references(configurations);
+        let mut invalid_service_names = HashSet::new();
+
+        for reason in &invalid_reasons {
+            if let StartupGraphError::MissingReference { service, .. } = reason {
+                invalid_service_names.insert(service.clone());
+            }
+        }
+
+        loop {
+            let newly_invalid = configurations
+                .iter()
+                .filter(|service| !invalid_service_names.contains(&service.name))
+                .filter(|service| {
+                    service
+                        .startup
+                        .requires
+                        .iter()
+                        .any(|required| invalid_service_names.contains(required))
+                })
+                .map(|service| service.name.clone())
+                .collect::<Vec<_>>();
+
+            if newly_invalid.is_empty() {
+                break;
+            }
+            invalid_service_names.extend(newly_invalid);
+        }
+
+        let mut invalid_names = invalid_service_names.iter().cloned().collect::<Vec<_>>();
+        invalid_names.sort();
+
+        for reason in &invalid_reasons {
+            eprintln!("Buginit configuration error: {reason}; service marked Failed and rejected");
+        }
+        for service in configurations {
+            if invalid_service_names.contains(&service.name)
+                && !invalid_reasons.iter().any(|reason| {
+                    matches!(reason, StartupGraphError::MissingReference { service: name, .. } if name == &service.name)
+                })
+            {
+                eprintln!(
+                    "Buginit configuration error: service '{}' Requires a rejected service; service marked Failed and rejected",
+                    service.name
+                );
+            }
+        }
+
+        let valid_configurations = configurations
+            .iter()
+            .filter(|service| !invalid_service_names.contains(&service.name))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        let graph = StartupGraph::new_with_known_services(&valid_configurations, configurations)
             .map_err(StartupCoordinatorError::GraphConstruction)?;
         let (startup_order, ordering_cycle_members) = match graph.startup_order() {
             Ok(order) => (order, Vec::new()),
@@ -108,7 +165,7 @@ impl StartupCoordinator {
                     cycle_members
                 );
 
-                let lookup: HashMap<String, usize> = configurations
+                let lookup: HashMap<String, usize> = valid_configurations
                     .iter()
                     .enumerate()
                     .map(|(index, service)| (service.name.clone(), index))
@@ -126,9 +183,12 @@ impl StartupCoordinator {
         };
 
         Ok(Self {
-            configurations: configurations.to_vec(),
+            all_configurations: configurations.to_vec(),
+            configurations: valid_configurations,
             graph,
             startup_order,
+            invalid_service_names: invalid_names,
+            invalid_reasons,
             ordering_cycle_members,
         })
     }
@@ -143,6 +203,14 @@ impl StartupCoordinator {
 
     pub(crate) fn configurations(&self) -> &[ServiceConfig] {
         &self.configurations
+    }
+
+    pub(crate) fn invalid_service_names(&self) -> &[String] {
+        &self.invalid_service_names
+    }
+
+    pub(crate) fn invalid_reasons(&self) -> &[StartupGraphError] {
+        &self.invalid_reasons
     }
 
     pub(crate) fn ordering_cycle_members(&self) -> &[String] {
@@ -162,7 +230,10 @@ impl StartupCoordinator {
     where
         F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
     {
-        let mut registry = process::initialize_pending_services(&self.configurations);
+        let mut registry = process::initialize_pending_services(&self.all_configurations);
+        for invalid_name in &self.invalid_service_names {
+            registry.mark_failed(invalid_name);
+        }
         for cycle_member in &self.ordering_cycle_members {
             registry.mark_failed(cycle_member);
         }
@@ -375,15 +446,20 @@ mod tests {
     }
 
     #[test]
-    fn propagates_graph_construction_errors() {
-        let configurations = vec![service("api", startup(&["missing"], &[]))];
+    fn propagates_genuine_graph_construction_errors() {
+        let configurations = vec![
+            service("api", startup(&[], &[])),
+            service("api", startup(&[], &[])),
+        ];
 
         let error = StartupCoordinator::prepare(&configurations).unwrap_err();
 
         assert!(matches!(
             error,
-            StartupCoordinatorError::GraphConstruction(StartupGraphError::MissingReference { .. })
-        ));
+            StartupCoordinatorError::GraphConstruction(
+                StartupGraphError::DuplicateServiceName(name)
+            ) if name == "api"
+        ))
     }
 
     #[test]

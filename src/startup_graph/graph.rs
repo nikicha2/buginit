@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::config::ServiceConfig;
 
@@ -11,6 +11,37 @@ pub(crate) struct StartupGraph {
 }
 
 impl StartupGraph {
+    pub(crate) fn missing_references(services: &[ServiceConfig]) -> Vec<StartupGraphError> {
+        let mut lookup = HashMap::with_capacity(services.len());
+
+        for (index, service) in services.iter().enumerate() {
+            lookup.entry(service.name.clone()).or_insert(index);
+        }
+
+        let mut errors = Vec::new();
+        for service in services {
+            for (relationship, references) in [
+                (RelationshipType::Requires, &service.startup.requires),
+                (RelationshipType::Wants, &service.startup.wants),
+                (RelationshipType::After, &service.startup.after),
+                (RelationshipType::Before, &service.startup.before),
+            ] {
+                for reference in references {
+                    if !lookup.contains_key(reference) {
+                        errors.push(StartupGraphError::MissingReference {
+                            service: service.name.clone(),
+                            relationship,
+                            reference: reference.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        errors
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(services: &[ServiceConfig]) -> Result<Self, StartupGraphError> {
         let mut lookup = HashMap::with_capacity(services.len());
 
@@ -49,6 +80,58 @@ impl StartupGraph {
                 let target_index =
                     resolve_reference(service, RelationshipType::Before, reference, &lookup)?;
                 add_edge(&mut ordering, source_index, target_index);
+            }
+        }
+
+        Ok(Self { nodes, ordering })
+    }
+
+    pub(crate) fn new_with_known_services(
+        services: &[ServiceConfig],
+        known_services: &[ServiceConfig],
+    ) -> Result<Self, StartupGraphError> {
+        let mut lookup = HashMap::with_capacity(services.len());
+
+        for (index, service) in services.iter().enumerate() {
+            if lookup.insert(service.name.clone(), index).is_some() {
+                return Err(StartupGraphError::DuplicateServiceName(
+                    service.name.clone(),
+                ));
+            }
+        }
+
+        let known_names = known_services
+            .iter()
+            .map(|service| service.name.as_str())
+            .collect::<HashSet<_>>();
+
+        let nodes = services.iter().map(StartupNode::from).collect::<Vec<_>>();
+        let mut ordering = vec![Vec::new(); nodes.len()];
+
+        for (source_index, service) in services.iter().enumerate() {
+            validate_references_against_known_names(
+                service,
+                RelationshipType::Requires,
+                &service.startup.requires,
+                &known_names,
+            )?;
+            validate_references_against_known_names(
+                service,
+                RelationshipType::Wants,
+                &service.startup.wants,
+                &known_names,
+            )?;
+
+            for reference in &service.startup.after {
+                if let Some(&target_index) = lookup.get(reference) {
+                    add_edge(&mut ordering, target_index, source_index);
+                }
+            }
+
+            for reference in &service.startup.before {
+                if let Some(&target_index) = lookup.get(reference) {
+                    add_edge(&mut ordering, source_index, target_index);
+                }
             }
         }
 
@@ -183,6 +266,7 @@ impl StartupGraph {
     }
 }
 
+#[cfg(test)]
 fn validate_references(
     service: &ServiceConfig,
     relationship: RelationshipType,
@@ -196,6 +280,25 @@ fn validate_references(
     Ok(())
 }
 
+fn validate_references_against_known_names(
+    service: &ServiceConfig,
+    relationship: RelationshipType,
+    references: &[String],
+    known_names: &HashSet<&str>,
+) -> Result<(), StartupGraphError> {
+    for reference in references {
+        if !known_names.contains(reference.as_str()) {
+            return Err(StartupGraphError::MissingReference {
+                service: service.name.clone(),
+                relationship,
+                reference: reference.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn resolve_reference(
     service: &ServiceConfig,
     relationship: RelationshipType,
