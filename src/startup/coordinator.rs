@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::config::loader::load_service_configs;
 use crate::config::{ConfigError, ServiceConfig, ServiceType};
 use crate::process;
-use crate::startup_graph::{StartupGraph, StartupGraphError};
+use crate::startup_graph::{RelationshipType, StartupGraph, StartupGraphError};
 
 #[derive(Debug)]
 pub(crate) enum StartupCoordinatorError {
@@ -71,6 +71,7 @@ pub(crate) struct StartupCoordinator {
     startup_order: Vec<usize>,
     invalid_service_names: Vec<String>,
     invalid_reasons: Vec<StartupGraphError>,
+    failed_configuration_names: Vec<String>,
     ordering_cycle_members: Vec<String>,
 }
 
@@ -86,56 +87,79 @@ impl StartupCoordinator {
         let report = load_service_configs(directory)
             .map_err(StartupCoordinatorError::ConfigurationLoading)?;
 
+        let failed_names = report
+            .errors
+            .iter()
+            .filter_map(|error| error.service_name.clone())
+            .collect::<Vec<_>>();
+
         // Per-file parse, validation, read, and duplicate-name failures are
         // partial-load errors. The valid subset can still be started by the
         // graph coordinator.
-        Self::prepare_from_configs(&report.services)
+        Self::prepare_from_configs_with_failed(&report.services, &failed_names)
     }
 
     pub(crate) fn prepare(
         configurations: &[ServiceConfig],
     ) -> Result<Self, StartupCoordinatorError> {
-        Self::prepare_from_configs(configurations)
+        Self::prepare_from_configs_with_failed(configurations, &[])
+    }
+
+    pub(crate) fn prepare_with_failed(
+        configurations: &[ServiceConfig],
+        failed_names: &[String],
+    ) -> Result<Self, StartupCoordinatorError> {
+        Self::prepare_from_configs_with_failed(configurations, failed_names)
     }
 
     pub(crate) fn prepare_from_configs(
         configurations: &[ServiceConfig],
     ) -> Result<Self, StartupCoordinatorError> {
-        let invalid_reasons = StartupGraph::missing_references(configurations);
+        Self::prepare_from_configs_with_failed(configurations, &[])
+    }
+
+    pub(crate) fn prepare_from_configs_with_failed(
+        configurations: &[ServiceConfig],
+        failed_configuration_names: &[String],
+    ) -> Result<Self, StartupCoordinatorError> {
+        let mut invalid_reasons = StartupGraph::missing_references(configurations);
         let mut invalid_service_names = HashSet::new();
 
-        for reason in &invalid_reasons {
-            if let StartupGraphError::MissingReference { service, .. } = reason {
-                invalid_service_names.insert(service.clone());
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for service in configurations {
+            *name_counts.entry(service.name.clone()).or_default() += 1;
+        }
+        for (name, count) in &name_counts {
+            if *count > 1 {
+                invalid_service_names.insert(name.clone());
+                if !invalid_reasons
+                    .iter()
+                    .any(|reason| matches!(reason, StartupGraphError::DuplicateServiceName(duplicate) if duplicate == name))
+                {
+                    invalid_reasons.push(StartupGraphError::DuplicateServiceName(name.clone()));
+                }
             }
         }
 
-        loop {
-            let newly_invalid = configurations
-                .iter()
-                .filter(|service| !invalid_service_names.contains(&service.name))
-                .filter(|service| {
-                    service
-                        .startup
-                        .requires
-                        .iter()
-                        .any(|required| invalid_service_names.contains(required))
-                })
-                .map(|service| service.name.clone())
-                .collect::<Vec<_>>();
-
-            if newly_invalid.is_empty() {
-                break;
-            }
-            invalid_service_names.extend(newly_invalid);
-        }
-
-        let mut invalid_names = invalid_service_names.iter().cloned().collect::<Vec<_>>();
-        invalid_names.sort();
-
         for reason in &invalid_reasons {
-            eprintln!("Buginit configuration error: {reason}; service marked Failed and rejected");
+            match reason {
+                StartupGraphError::MissingReference {
+                    service,
+                    relationship: RelationshipType::Wants,
+                    reference,
+                } => eprintln!(
+                    "Buginit configuration error: service '{service}' Wants missing service '{reference}'; it can still start"
+                ),
+                StartupGraphError::MissingReference { .. } => {
+                    eprintln!("Buginit configuration error: {reason}; service marked Failed and rejected");
+                }
+                StartupGraphError::DuplicateServiceName(name) => eprintln!(
+                    "Buginit configuration error: duplicate service name '{name}'; all instances marked Failed"
+                ),
+                StartupGraphError::OrderingCycle(_) => {}
+            }
         }
+
         for service in configurations {
             if invalid_service_names.contains(&service.name)
                 && !invalid_reasons.iter().any(|reason| {
@@ -182,13 +206,18 @@ impl StartupCoordinator {
             Err(error) => return Err(StartupCoordinatorError::StartupOrderCalculation(error)),
         };
 
+        let mut failed_configuration_names = failed_configuration_names.to_vec();
+        failed_configuration_names.sort();
+        failed_configuration_names.dedup();
+
         Ok(Self {
             all_configurations: configurations.to_vec(),
             configurations: valid_configurations,
             graph,
             startup_order,
-            invalid_service_names: invalid_names,
+            invalid_service_names: invalid_service_names.into_iter().collect(),
             invalid_reasons,
+            failed_configuration_names,
             ordering_cycle_members,
         })
     }
@@ -220,7 +249,16 @@ impl StartupCoordinator {
     pub(crate) fn start_services(
         &self,
     ) -> Result<process::ServiceRegistry, StartupCoordinatorError> {
-        self.start_services_with(&mut |service, registry| process::start_service(service, registry))
+        self.start_services_with_failed(&[])
+    }
+
+    pub(crate) fn start_services_with_failed(
+        &self,
+        failed_services: &[String],
+    ) -> Result<process::ServiceRegistry, StartupCoordinatorError> {
+        self.start_services_with_failed_and_spawn(failed_services, &mut |service, registry| {
+            process::start_service(service, registry)
+        })
     }
 
     fn start_services_with<F>(
@@ -230,7 +268,24 @@ impl StartupCoordinator {
     where
         F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
     {
+        self.start_services_with_failed_and_spawn(&[], spawn)
+    }
+
+    fn start_services_with_failed_and_spawn<F>(
+        &self,
+        failed_services: &[String],
+        spawn: &mut F,
+    ) -> Result<process::ServiceRegistry, StartupCoordinatorError>
+    where
+        F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
+    {
         let mut registry = process::initialize_pending_services(&self.all_configurations);
+        for invalid_name in &self.failed_configuration_names {
+            registry.mark_failed(invalid_name);
+        }
+        for invalid_name in failed_services {
+            registry.mark_failed(invalid_name);
+        }
         for invalid_name in &self.invalid_service_names {
             registry.mark_failed(invalid_name);
         }

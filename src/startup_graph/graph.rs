@@ -63,12 +63,6 @@ impl StartupGraph {
                 &service.startup.requires,
                 &lookup,
             )?;
-            validate_references(
-                service,
-                RelationshipType::Wants,
-                &service.startup.wants,
-                &lookup,
-            )?;
 
             for reference in &service.startup.after {
                 let target_index =
