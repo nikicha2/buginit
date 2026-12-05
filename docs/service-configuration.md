@@ -39,20 +39,31 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 ### `[Unit] Requires`
 
 - **Section:** `[Unit]`
-- **Purpose:** Declares services that are required for this service to start. A service with a `Requires` dependency should only start if all its required services start successfully and become ready.
+- **Purpose:** Declares services that are required for this service to start. A service with a `Requires` dependency starts only if all its required services start successfully and become ready.
 - **Format:** One or more whitespace-separated service names, for example `Requires=database cache`.
 - **Default:** No required services.
 - **Validation:** Duplicate service names within the list and references to the service itself are rejected. References to other services are not checked during configuration parsing; they are resolved when building the startup graph.
-- **Implementation status:** **Implemented.** The parser and validator handle this attribute, the startup coordinator recursively starts required services first, and the dependent is marked `Failed` if any required service fails or does not reach `Ready`. Shared required services are started once. A cycle among `Requires` dependencies is detected and reported as a dependency cycle.
+- **Implementation status:** **Implemented.** The parser and validator handle this attribute, the startup coordinator recursively starts required services first, and the dependent is marked `Failed` if any required service fails or does not reach `Ready`. Shared required services are started once. A cycle made entirely of mandatory `Requires` relationships is detected and reported as a dependency cycle. A cycle that includes `Wants` is not treated as a mandatory dependency cycle; traversal defers that optional branch and retries it after the optional relationship has been broken by normal startup.
 
 ### `[Unit] Wants`
 
 - **Section:** `[Unit]`
-- **Purpose:** Declares optional services that Buginit should attempt to start alongside this service. Unlike `Requires`, failure to start a wanted service must not prevent this service from starting.
+- **Purpose:** Declares optional services that Buginit should attempt to start alongside this service. `Wants` does not make the wanted service mandatory: a missing wanted service, a wanted service's startup failure, or a wanted service's unsupported type does not prevent the requesting service from reaching `Ready`.
 - **Format:** One or more whitespace-separated service names.
 - **Default:** No wanted services.
 - **Validation:** The value cannot be empty. Names must be unique within `Wants`, and a service cannot list itself.
-- **Implementation status:** **Implemented.** Wanted services are recursively started before the service that lists them. A wanted service's spawn failure or `Failed` state does not block the dependent service, and shared wanted services are attempted only once.
+- **Implementation status:** **Implemented.** During recursive startup, Buginit attempts existing wanted services before starting the requesting service. `Wants` itself does not create an ordering edge or make the wanted service a mandatory dependency.
+
+  **Runtime behavior:**
+
+  - If a wanted service name does not exist, it is reported as a missing optional reference. The missing service is ignored, and the requesting service can still start normally.
+  - If a wanted service starts successfully, it reaches `Ready`; once it is no longer pending, it is not started again during shared traversal.
+  - If a wanted service fails to spawn, or is a `notify` service whose type is unsupported, it is left or marked `Failed`. This does not fail or block the requesting service.
+  - A wanted service's own `Requires` dependencies are mandatory for that wanted service: all such dependencies must reach `Ready` before the wanted service starts. Failure of those dependencies makes the wanted service `Failed`, but does not make the original requester `Failed`.
+  - A wanted service also participates recursively in ordering constraints. `After` and `Before` predecessors discovered for the wanted service are started or considered before it. A predecessor that fails does not by itself block the successor, unless the successor has a mandatory `Requires` relationship on that predecessor.
+  - A wanted service can be deferred when recursive traversal encounters an optional cycle or an ordering predecessor that cannot yet be traversed. Mutual `Wants` cycles are broken for startup: one service starts first and becomes `Ready`, after which traversal retries the deferred wanted service. The same retry behavior applies to a wanted branch deferred by a mixed `Wants`/`Requires` cycle. No optional cycle is reported as a mandatory dependency-cycle failure.
+  - A cycle containing only mandatory `Requires` relationships is still detected and both (or all) participating services are marked `Failed`. `After`/`Before` ordering cycles are separate ordering-cycle failures handled by the graph and are not converted into `Wants` failures.
+  - Ordering constraints do not turn a wanted service into a mandatory dependency. A service listed in `After` or `Before` is an ordering predecessor/successor, not a required dependency, and does not gate readiness unless it is also named in `Requires`.
 
 ### `[Unit] After`
 
@@ -206,8 +217,8 @@ RestartLimit=3
 ### Example section explanation
 
 - `Requires=database cache` declares the service's mandatory dependencies. The runtime starts both named services first and marks this service `Failed` if either does not reach `Ready`.
-- `Wants=network` attempts to start `network` before this service. Failure of `network` does not block this service.
-- `After=database cache` and `Before=logger` participate in the startup graph's topological ordering.
+- `Wants=network` attempts to start `network` before this service. `network` is optional: if it is missing, fails to spawn, or uses unsupported `notify` startup, this service can still become `Ready`. If `network` has its own `Requires`, those dependencies must reach `Ready` before `network` starts.
+- `After=database cache` and `Before=logger` participate in the startup graph's topological ordering. They do not make `database`, `cache`, or `logger` mandatory dependencies of this service unless those names are also listed in `Requires`.
 - `OnFailure=notify clean-up` is stored and validated, but its runtime activation behavior is not implemented.
 - `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it.
 - `ExecStart` invokes `/usr/bin/example` with `--verbose`, `--port`, and `8080` as arguments. The quoted `8080` remains a single argument.
@@ -236,7 +247,7 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | Attribute | Current status |
 |---|---|
 | `[Unit] Requires` | **Implemented** — parsed, validated, and used to start dependencies and gate dependents on `Ready`. |
-| `[Unit] Wants` | **Implemented** — wanted services are attempted before the dependent, and their failure does not block the dependent. |
+| `[Unit] Wants` | **Implemented** — existing wanted services are recursively attempted before the dependent, their own mandatory dependencies are enforced, and missing, failed, or unsupported wanted services do not block the dependent. Optional cycles are deferred and retried. |
 | `[Unit] After` | **Implemented** — parsed, validated, and converted into startup graph ordering edges. |
 | `[Unit] Before` | **Implemented** — parsed, validated, and converted into startup graph ordering edges. |
 | `[Unit] OnFailure` | **Parsed and stored, runtime behavior not implemented** — no failure activation effect. |
