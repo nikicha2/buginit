@@ -2,7 +2,7 @@ mod service_starter;
 
 use std::{collections::HashMap, fmt};
 
-use crate::config::{ServiceConfig, validation::DuplicateServiceNameError};
+use crate::config::ServiceConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessExit {
@@ -34,7 +34,8 @@ pub(crate) fn process_exit_from_wait_status(status: libc::c_int) -> ProcessExit 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceState {
     Pending,
-    Started,
+    Starting,
+    Ready,
     Failed,
     Exited(ProcessExit),
 }
@@ -48,6 +49,23 @@ pub(crate) struct ServiceRegistry {
 impl ServiceRegistry {
     pub(crate) fn states(&self) -> &HashMap<String, ServiceState> {
         &self.states
+    }
+
+    pub(crate) fn is_pending(&self, service_name: &str) -> bool {
+        self.states
+            .get(service_name)
+            .is_some_and(|state| *state == ServiceState::Pending)
+    }
+
+    pub(crate) fn is_ready(&self, service_name: &str) -> bool {
+        self.states
+            .get(service_name)
+            .is_some_and(|state| *state == ServiceState::Ready)
+    }
+
+    pub(crate) fn mark_failed(&mut self, service_name: &str) {
+        self.states
+            .insert(service_name.to_string(), ServiceState::Failed);
     }
 
     pub(crate) fn associate_pid(&mut self, pid: libc::pid_t, service_name: String) {
@@ -70,11 +88,7 @@ impl ServiceRegistry {
     }
 }
 
-pub(crate) fn start_services(
-    services: &[ServiceConfig],
-) -> Result<ServiceRegistry, DuplicateServiceNameError> {
-    crate::config::validation::validate_unique_names(services)?;
-
+pub(crate) fn initialize_pending_services(services: &[ServiceConfig]) -> ServiceRegistry {
     let mut registry = ServiceRegistry::default();
 
     for service in services {
@@ -82,108 +96,54 @@ pub(crate) fn start_services(
             .states
             .insert(service.name.clone(), ServiceState::Pending);
     }
+    registry
+}
 
-    loop {
-        let mut progress = false;
+pub(crate) fn start_service_with<F>(
+    service: &ServiceConfig,
+    registry: &mut ServiceRegistry,
+    mut spawn: F,
+) -> std::io::Result<u32>
+where
+    F: FnMut(&ServiceConfig) -> std::io::Result<u32>,
+{
+    registry
+        .states
+        .insert(service.name.clone(), ServiceState::Starting);
 
-        for service in services {
-            if registry.states[&service.name] != ServiceState::Pending {
-                continue;
-            }
-
-            let after_ready = service.startup.after.iter().all(|dependency| {
+    match spawn(service) {
+        Ok(pid) => match libc::pid_t::try_from(pid) {
+            Ok(pid) => {
+                registry.associate_pid(pid, service.name.clone());
                 registry
                     .states
-                    .get(dependency)
-                    .is_some_and(|state| *state != ServiceState::Pending)
-            });
-
-            let requires_ready =
-                service.startup.requires.iter().all(|dependency| {
-                    registry.states.get(dependency) == Some(&ServiceState::Started)
-                });
-
-            let requires_failed = service.startup.requires.iter().any(|dependency| {
-                matches!(
-                    registry.states.get(dependency),
-                    None | Some(ServiceState::Failed) | Some(ServiceState::Exited(_))
-                )
-            });
-
-            if requires_failed {
-                eprintln!(
-                    "Skipping {}: a required service failed or doesn't exist",
-                    service.name
-                );
-
+                    .insert(service.name.clone(), ServiceState::Ready);
+                Ok(pid as u32)
+            }
+            Err(_) => {
                 registry
                     .states
                     .insert(service.name.clone(), ServiceState::Failed);
-                progress = true;
-                continue;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to track PID for {}: PID out of range", service.name),
+                ))
             }
-
-            if !after_ready || !requires_ready {
-                println!("{} is waiting for dependencies", service.name);
-                continue;
-            }
-
-            match service_starter::start_service(service) {
-                Ok(pid) => {
-                    println!("Started {} with PID {}", service.name, pid);
-                    registry
-                        .states
-                        .insert(service.name.clone(), ServiceState::Started);
-
-                    if let Ok(pid) = libc::pid_t::try_from(pid) {
-                        registry.associate_pid(pid, service.name.clone());
-                    } else {
-                        eprintln!("Failed to track PID for {}: PID out of range", service.name);
-                        registry
-                            .states
-                            .insert(service.name.clone(), ServiceState::Failed);
-                    }
-                }
-                Err(error) => {
-                    eprintln!("Failed to start {}: {}", service.name, error);
-                    registry
-                        .states
-                        .insert(service.name.clone(), ServiceState::Failed);
-                }
-            }
-
-            progress = true;
-        }
-
-        if !progress {
-            break;
-        }
-    }
-
-    for service in services {
-        if registry.states[&service.name] == ServiceState::Pending {
-            eprintln!(
-                "Skipping {}: unresolved or circular dependencies",
-                service.name
-            );
-
+        },
+        Err(error) => {
             registry
                 .states
                 .insert(service.name.clone(), ServiceState::Failed);
+            Err(error)
         }
     }
-
-    Ok(registry)
 }
 
-pub(crate) fn initialize_services(services: &[ServiceConfig]) -> ServiceRegistry {
-    match start_services(services) {
-        Ok(registry) => registry,
-        Err(error) => {
-            eprintln!("Failed to start services: {error}");
-            ServiceRegistry::default()
-        }
-    }
+pub(crate) fn start_service(
+    service: &ServiceConfig,
+    registry: &mut ServiceRegistry,
+) -> std::io::Result<u32> {
+    start_service_with(service, registry, service_starter::start_service)
 }
 
 #[cfg(test)]
@@ -219,22 +179,43 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_names_do_not_start_processes() {
-        let services = vec![service("duplicate"), service("duplicate")];
+    fn simple_service_transitions_through_starting_to_ready() {
+        let service = service("worker");
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
 
-        let error = start_services(&services).unwrap_err();
+        start_service_with(&service, &mut registry, |_service| Ok(4321)).unwrap();
 
-        assert_eq!(error.duplicate_name, "duplicate");
+        assert_eq!(registry.states()["worker"], ServiceState::Ready);
+        assert_eq!(registry.pid_to_service[&4321], "worker");
     }
 
     #[test]
-    fn initialize_with_duplicate_names_returns_empty_registry() {
-        let services = vec![service("duplicate"), service("duplicate")];
+    fn failed_spawn_transitions_service_to_failed() {
+        let service = service("worker");
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
 
-        let registry = initialize_services(&services);
+        let error = start_service_with(&service, &mut registry, |_service| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "executable not found",
+            ))
+        })
+        .unwrap_err();
 
-        assert!(registry.states().is_empty());
-        assert!(registry.pid_to_service.is_empty());
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn pid_conversion_failure_transitions_service_to_failed() {
+        let service = service("worker");
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+
+        // A high u32 value cannot be converted to i32 and must mark the service failed.
+        let error =
+            start_service_with(&service, &mut registry, |_service| Ok(u32::MAX)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
     }
 
     #[test]
@@ -242,7 +223,7 @@ mod tests {
         let mut registry = ServiceRegistry::default();
         registry
             .states
-            .insert("database".to_string(), ServiceState::Started);
+            .insert("database".to_string(), ServiceState::Starting);
 
         registry.associate_pid(1234, "database".to_string());
 
@@ -253,11 +234,29 @@ mod tests {
     }
 
     #[test]
+    fn starting_and_ready_are_distinct_states() {
+        assert_ne!(ServiceState::Starting, ServiceState::Ready);
+
+        let mut registry = ServiceRegistry::default();
+        registry
+            .states
+            .insert("worker".to_string(), ServiceState::Starting);
+
+        assert_eq!(registry.states()["worker"], ServiceState::Starting);
+
+        registry
+            .states
+            .insert("worker".to_string(), ServiceState::Ready);
+
+        assert_eq!(registry.states()["worker"], ServiceState::Ready);
+    }
+
+    #[test]
     fn child_exit_updates_service_and_removes_pid() {
         let mut registry = ServiceRegistry::default();
         registry
             .states
-            .insert("worker".to_string(), ServiceState::Started);
+            .insert("worker".to_string(), ServiceState::Starting);
         registry.associate_pid(4321, "worker".to_string());
 
         let handled = registry.handle_child_exit(4321, 7 << 8);
@@ -278,10 +277,10 @@ mod tests {
         let mut registry = ServiceRegistry::default();
         registry
             .states
-            .insert("worker".to_string(), ServiceState::Started);
+            .insert("worker".to_string(), ServiceState::Starting);
 
         assert_eq!(registry.handle_child_exit(9999, 0), None);
-        assert_eq!(registry.states()["worker"], ServiceState::Started);
+        assert_eq!(registry.states()["worker"], ServiceState::Starting);
     }
 
     #[test]
@@ -294,5 +293,17 @@ mod tests {
             process_exit_from_wait_status(libc::SIGTERM),
             ProcessExit::Signaled(libc::SIGTERM)
         );
+    }
+
+    #[test]
+    fn real_spawn_failure_reports_not_found_and_transitions_to_failed() {
+        let mut service = service("worker");
+        service.execution.program = "/definitely/not/a/real/executable".to_string();
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+
+        let error = start_service(&service, &mut registry).unwrap_err();
+
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 }

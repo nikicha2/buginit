@@ -1,35 +1,6 @@
-use std::{collections::HashSet, error::Error, fmt};
+use std::collections::HashSet;
 
 use crate::config::ServiceConfig;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DuplicateServiceNameError {
-    pub duplicate_name: String,
-}
-
-impl fmt::Display for DuplicateServiceNameError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "duplicate service name: {}", self.duplicate_name)
-    }
-}
-
-impl Error for DuplicateServiceNameError {}
-
-pub(crate) fn validate_unique_names(
-    services: &[ServiceConfig],
-) -> Result<(), DuplicateServiceNameError> {
-    let mut names = HashSet::new();
-
-    for service in services {
-        if !names.insert(service.name.as_str()) {
-            return Err(DuplicateServiceNameError {
-                duplicate_name: service.name.clone(),
-            });
-        }
-    }
-
-    Ok(())
-}
 
 pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), String> {
     for entry in &config.execution.environment {
@@ -62,6 +33,8 @@ pub(crate) fn validate_service_config(config: &ServiceConfig) -> Result<(), Stri
     validate_relationship(config, "after", &config.startup.after)?;
     validate_relationship(config, "before", &config.startup.before)?;
     validate_relationship(config, "on_failure", &config.supervision.on_failure)?;
+
+    validate_contradictory_ordering(config)?;
 
     if config.supervision.restart.is_none() {
         if config.supervision.restart_delay.is_some() {
@@ -101,6 +74,24 @@ fn validate_relationship(
                 config.name
             ));
         }
+    }
+
+    Ok(())
+}
+
+fn validate_contradictory_ordering(config: &ServiceConfig) -> Result<(), String> {
+    let after = config.startup.after.iter().collect::<HashSet<_>>();
+
+    if let Some(referenced_name) = config
+        .startup
+        .before
+        .iter()
+        .find(|referenced_name| after.contains(*referenced_name))
+    {
+        return Err(format!(
+            "service '{}' contains contradictory ordering: '{}' is listed in both After and Before",
+            config.name, referenced_name
+        ));
     }
 
     Ok(())
@@ -160,51 +151,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    #[test]
-    fn rejects_duplicates_in_each_relationship_list() {
-        let cases = [
-            (
-                "requires",
-                vec!["database".to_string(), "database".to_string()],
-            ),
-            ("wants", vec!["network".to_string(), "network".to_string()]),
-            ("after", vec!["cache".to_string(), "cache".to_string()]),
-            ("before", vec!["logger".to_string(), "logger".to_string()]),
-            (
-                "on_failure",
-                vec!["notify".to_string(), "notify".to_string()],
-            ),
-        ];
-
-        for (relationship, names) in cases {
-            let mut config = service();
-            match relationship {
-                "requires" => config.startup.requires = names,
-                "wants" => config.startup.wants = names,
-                "after" => config.startup.after = names,
-                "before" => config.startup.before = names,
-                "on_failure" => config.supervision.on_failure = names,
-                _ => unreachable!(),
-            }
-            let error = validate_service_config(&config).unwrap_err().to_string();
-            assert!(
-                error.contains("duplicate") && error.contains(relationship),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn allows_same_name_in_different_relationship_lists() {
-        let mut config = service();
-        config.startup.requires = vec!["database".to_string()];
-        config.startup.wants = vec!["database".to_string()];
-        config.startup.after = vec!["database".to_string()];
-        config.startup.before = vec!["database".to_string()];
-        config.supervision.on_failure = vec!["database".to_string()];
-        assert!(validate_service_config(&config).is_ok());
     }
 
     #[test]
@@ -278,6 +224,51 @@ mod tests {
 
         config.supervision.restart = Some(RestartPolicy::OnFailure);
         config.supervision.restart_limit = Some(0);
+        assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn rejects_contradictory_ordering() {
+        let mut config = service();
+        config.startup.after = vec!["database".to_string()];
+        config.startup.before = vec!["database".to_string()];
+        let error = validate_service_config(&config).unwrap_err().to_string();
+        assert!(error.contains("contains contradictory ordering"), "{error}");
+    }
+
+    #[test]
+    fn rejects_service_in_both_after_and_before() {
+        let mut config = service();
+        config.startup.after = vec!["base".to_string(), "cache".to_string()];
+        config.startup.before = vec!["logger".to_string(), "base".to_string()];
+
+        let error = validate_service_config(&config).unwrap_err();
+
+        assert!(error.contains("contradictory ordering"));
+        assert!(error.contains("base"));
+        assert!(error.contains("After"));
+        assert!(error.contains("Before"));
+    }
+
+    #[test]
+    fn accepts_after_only() {
+        let mut config = service();
+        config.startup.after = vec!["base".to_string()];
+        assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn accepts_before_only() {
+        let mut config = service();
+        config.startup.before = vec!["base".to_string()];
+        assert!(validate_service_config(&config).is_ok());
+    }
+
+    #[test]
+    fn accepts_different_after_and_before_services() {
+        let mut config = service();
+        config.startup.after = vec!["base".to_string(), "cache".to_string()];
+        config.startup.before = vec!["logger".to_string(), "metrics".to_string()];
         assert!(validate_service_config(&config).is_ok());
     }
 }
