@@ -149,10 +149,7 @@ impl StartupCoordinator {
             } = reason
                 && matches!(
                     relationship,
-                    RelationshipType::Wants
-                        | RelationshipType::Requires
-                        | RelationshipType::After
-                        | RelationshipType::Before
+                    RelationshipType::Requires | RelationshipType::After | RelationshipType::Before
                 )
             {
                 invalid_service_names.insert(service.clone());
@@ -1080,5 +1077,66 @@ mod tests {
 
         assert_eq!(registry.states()["api"], process::ServiceState::Failed);
         assert_eq!(registry.states()["healthy"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn missing_wants_dependency_is_reported_but_owner_still_starts() {
+        let configurations = vec![relationship_service("api", &[], &["optional"], &[], &[])];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+
+        assert!(
+            !coordinator
+                .invalid_service_names()
+                .contains(&"api".to_string())
+        );
+        assert!(coordinator.invalid_reasons().iter().any(|reason| matches!(
+            reason,
+            StartupGraphError::MissingReference {
+                service,
+                relationship: RelationshipType::Wants,
+                reference,
+            } if service == "api" && reference == "optional"
+        )));
+
+        let registry = run_with(&coordinator, |service, registry| {
+            process::start_service_with(service, registry, |_service| Ok(299))
+        })
+        .unwrap();
+
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn missing_requires_dependency_is_reported_and_owner_is_failed() {
+        let configurations = vec![
+            relationship_service("api", &["required"], &[], &[], &[]),
+            relationship_service("independent", &[], &[], &[], &[]),
+        ];
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+
+        assert!(
+            coordinator
+                .invalid_service_names()
+                .contains(&"api".to_string())
+        );
+        assert!(coordinator.invalid_reasons().iter().any(|reason| matches!(
+            reason,
+            StartupGraphError::MissingReference {
+                service,
+                relationship: RelationshipType::Requires,
+                reference,
+            } if service == "api" && reference == "required"
+        )));
+
+        let registry = run_with(&coordinator, |service, registry| {
+            process::start_service_with(service, registry, |_service| Ok(298))
+        })
+        .unwrap();
+
+        assert_eq!(registry.states()["api"], process::ServiceState::Failed);
+        assert_eq!(
+            registry.states()["independent"],
+            process::ServiceState::Ready
+        );
     }
 }
