@@ -142,6 +142,24 @@ impl StartupCoordinator {
         }
 
         for reason in &invalid_reasons {
+            if let StartupGraphError::MissingReference {
+                service,
+                relationship,
+                ..
+            } = reason
+                && matches!(
+                    relationship,
+                    RelationshipType::Wants
+                        | RelationshipType::Requires
+                        | RelationshipType::After
+                        | RelationshipType::Before
+                )
+            {
+                invalid_service_names.insert(service.clone());
+            }
+        }
+
+        for reason in &invalid_reasons {
             match reason {
                 StartupGraphError::MissingReference {
                     service,
@@ -151,7 +169,9 @@ impl StartupCoordinator {
                     "Buginit configuration error: service '{service}' Wants missing service '{reference}'; it can still start"
                 ),
                 StartupGraphError::MissingReference { .. } => {
-                    eprintln!("Buginit configuration error: {reason}; service marked Failed and rejected");
+                    eprintln!(
+                        "Buginit configuration error: {reason}; service marked Failed and rejected"
+                    );
                 }
                 StartupGraphError::DuplicateServiceName(name) => eprintln!(
                     "Buginit configuration error: duplicate service name '{name}'; all instances marked Failed"
@@ -505,16 +525,17 @@ mod tests {
         let configurations = vec![
             service("api", startup(&[], &[])),
             service("api", startup(&[], &[])),
+            service("healthy", startup(&[], &[])),
         ];
 
-        let error = StartupCoordinator::prepare(&configurations).unwrap_err();
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let registry = run_with(&coordinator, |service, registry| {
+            process::start_service_with(service, registry, |_service| Ok(950))
+        })
+        .unwrap();
 
-        assert!(matches!(
-            error,
-            StartupCoordinatorError::GraphConstruction(
-                StartupGraphError::DuplicateServiceName(name)
-            ) if name == "api"
-        ))
+        assert_eq!(registry.states()["api"], process::ServiceState::Failed);
+        assert_eq!(registry.states()["healthy"], process::ServiceState::Ready);
     }
 
     #[test]
@@ -1041,5 +1062,23 @@ mod tests {
         let _ = fs::remove_dir_all(directory);
         assert_eq!(attempts, vec!["good"]);
         assert_eq!(registry.states()["good"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn duplicate_service_names_are_failed_without_affecting_independent_services() {
+        let configurations = vec![
+            service("api", startup(&[], &[])),
+            service("api", startup(&[], &[])),
+            service("healthy", startup(&[], &[])),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let registry = run_with(&coordinator, |service, registry| {
+            process::start_service_with(service, registry, |_service| Ok(950))
+        })
+        .unwrap();
+
+        assert_eq!(registry.states()["api"], process::ServiceState::Failed);
+        assert_eq!(registry.states()["healthy"], process::ServiceState::Ready);
     }
 }

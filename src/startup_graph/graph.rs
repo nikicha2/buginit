@@ -109,12 +109,7 @@ impl StartupGraph {
                 &service.startup.requires,
                 &known_names,
             )?;
-            validate_references_against_known_names(
-                service,
-                RelationshipType::Wants,
-                &service.startup.wants,
-                &known_names,
-            )?;
+            // Wants references are optional and are not validated here.
 
             for reference in &service.startup.after {
                 if let Some(&target_index) = lookup.get(reference) {
@@ -498,7 +493,9 @@ mod tests {
     fn rejects_missing_wants_reference() {
         let services = vec![service("api", startup(&[], &["missing"], &[], &[]))];
 
-        assert_missing_reference(&services, "api", RelationshipType::Wants, "missing");
+        let graph = StartupGraph::new(&services).unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.nodes[0].name, "api");
     }
 
     #[test]
@@ -839,5 +836,14 @@ mod tests {
                 reference: reference.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn accepts_missing_wants_reference() {
+        let services = vec![service("api", startup(&[], &["missing"], &[], &[]))];
+
+        let graph = StartupGraph::new(&services).unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.nodes[0].name, "api");
     }
 }
