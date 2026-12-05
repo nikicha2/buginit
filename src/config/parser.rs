@@ -504,6 +504,31 @@ fn shell_split(value: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
+fn trim_exec_start_value(value: &str) -> &str {
+    let value = value.trim_start();
+    let mut end = value.len();
+
+    while end > 0 {
+        let (start, character) = value[..end].char_indices().next_back().unwrap();
+        if !character.is_whitespace() {
+            break;
+        }
+
+        let backslashes = value[..start]
+            .chars()
+            .rev()
+            .take_while(|&c| c == '\\')
+            .count();
+        if backslashes % 2 == 1 {
+            break;
+        }
+
+        end = start;
+    }
+
+    &value[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,6 +846,10 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
                 "[Service]\nExecStart=/bin/true\nRestartLimit=0\n",
                 "restart_limit",
             ),
+            (
+                "[Unit]\nAfter=base cache\nBefore=logger base\n[Service]\nExecStart=/bin/true\n",
+                "contradictory ordering",
+            ),
         ];
 
         for (contents, expected) in cases {
@@ -831,29 +860,4 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
             );
         }
     }
-}
-
-fn trim_exec_start_value(value: &str) -> &str {
-    let value = value.trim_start();
-    let mut end = value.len();
-
-    while end > 0 {
-        let (start, character) = value[..end].char_indices().next_back().unwrap();
-        if !character.is_whitespace() {
-            break;
-        }
-
-        let backslashes = value[..start]
-            .chars()
-            .rev()
-            .take_while(|&c| c == '\\')
-            .count();
-        if backslashes % 2 == 1 {
-            break;
-        }
-
-        end = start;
-    }
-
-    &value[..end]
 }

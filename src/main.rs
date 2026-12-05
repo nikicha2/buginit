@@ -2,6 +2,8 @@ mod config;
 mod event;
 mod event_loop;
 mod process;
+mod startup;
+mod startup_graph;
 
 use std::sync::mpsc;
 
@@ -29,6 +31,25 @@ fn main() {
         eprintln!("Buginit configuration error: {error}");
     }
 
+    let coordinator = match startup::StartupCoordinator::prepare(&report.services) {
+        Ok(coordinator) => coordinator,
+        Err(error) => {
+            if matches!(
+                error,
+                startup::StartupCoordinatorError::GraphConstruction(_)
+            ) {
+                eprintln!("Buginit fatal startup graph error: {error}");
+                eprintln!("No services were started and service states are unavailable.");
+            } else {
+                eprintln!("Buginit fatal startup error: {error}");
+                eprintln!("No service states will be reported. PID 1 will remain alive.");
+                keep_pid1_alive();
+            }
+            eprintln!("PID 1 will remain alive.");
+            keep_pid1_alive();
+        }
+    };
+
     let (tx, rx) = mpsc::channel();
 
     let (reaper_handle, reaper_thread) = match process::start_child_reaper(tx.clone()) {
@@ -39,13 +60,26 @@ fn main() {
         }
     };
 
-    let mut registry = process::initialize_services(&report.services);
+    let failed_service_names = report
+        .errors
+        .iter()
+        .filter_map(|error| error.service_name.clone())
+        .collect::<Vec<_>>();
 
-    println!("Service states: {:?}", registry.states());
+    match coordinator.start_services_with_failed(&failed_service_names) {
+        Ok(mut registry) => {
+            println!("Service states: {:?}", registry.states());
 
-    drop(tx);
+            drop(tx);
 
-    event_loop::run(rx, &mut registry);
+            event_loop::run(rx, &mut registry);
+        }
+        Err(error) => {
+            eprintln!("Buginit fatal startup error: {error}");
+            eprintln!("No service states will be reported. PID 1 will remain alive.");
+            keep_pid1_alive();
+        }
+    };
 
     reaper_handle.close();
     if let Err(error) = reaper_thread.join() {

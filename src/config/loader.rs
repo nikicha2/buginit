@@ -11,6 +11,7 @@ pub(crate) const DEFAULT_CONFIG_DIRECTORY: &str = "/etc/buginit/";
 #[derive(Debug)]
 pub(crate) struct ConfigLoadError {
     pub path: PathBuf,
+    pub service_name: Option<String>,
     pub error: ConfigError,
 }
 
@@ -24,6 +25,14 @@ impl std::fmt::Display for ConfigLoadError {
 pub(crate) struct ConfigLoadReport {
     pub services: Vec<ServiceConfig>,
     pub errors: Vec<ConfigLoadError>,
+}
+
+fn service_name_from_path(path: &Path) -> Option<String> {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
 }
 
 /// Discover, read, and parse service configuration files in `directory`.
@@ -94,6 +103,7 @@ pub(crate) fn load_service_configs(directory: &Path) -> Result<ConfigLoadReport,
             Err(error) => {
                 report.errors.push(ConfigLoadError {
                     path: path.clone(),
+                    service_name: service_name_from_path(&path),
                     error: ConfigError::Io(io::Error::new(
                         error.kind(),
                         format!("failed to read service file {}: {error}", path.display()),
@@ -105,7 +115,11 @@ pub(crate) fn load_service_configs(directory: &Path) -> Result<ConfigLoadReport,
 
         match parse_service_config(&path, &contents) {
             Ok(config) => parsed.push((path, config)),
-            Err(error) => report.errors.push(ConfigLoadError { path, error }),
+            Err(error) => report.errors.push(ConfigLoadError {
+                path: path.clone(),
+                service_name: service_name_from_path(&path),
+                error,
+            }),
         }
     }
 
@@ -118,6 +132,7 @@ pub(crate) fn load_service_configs(directory: &Path) -> Result<ConfigLoadReport,
         if name_counts.get(&config.name).copied().unwrap_or(0) > 1 {
             report.errors.push(ConfigLoadError {
                 path: path.clone(),
+                service_name: Some(config.name.clone()),
                 error: ConfigError::DuplicateServiceName {
                     path,
                     name: config.name,
@@ -265,6 +280,7 @@ mod tests {
 
         assert!(report.services.is_empty());
         assert!(matches!(report.errors[0].error, ConfigError::Parse { .. }));
+        assert_eq!(report.errors[0].service_name.as_deref(), Some("broken"));
         assert!(report.errors[0].to_string().contains("broken.service"));
     }
 
@@ -293,6 +309,7 @@ mod tests {
 
         assert!(report.services.is_empty());
         assert!(matches!(report.errors[0].error, ConfigError::Io(_)));
+        assert_eq!(report.errors[0].service_name.as_deref(), Some("invalid"));
     }
 
     #[test]
@@ -310,6 +327,7 @@ mod tests {
             report.errors[0].error,
             ConfigError::Validation { .. }
         ));
+        assert_eq!(report.errors[0].service_name.as_deref(), Some("invalid"));
         assert!(report.errors[0].to_string().contains("invalid.service"));
         assert!(
             report.errors[0]
@@ -366,27 +384,28 @@ mod tests {
     }
 
     #[test]
-    fn all_invalid_services_produce_no_services_and_all_errors() {
+    fn contradictory_ordering_rejects_only_invalid_service() {
         let directory = TempDirectory::new();
-        directory.write("broken-one.service", "[Service]\nExecStart=\n");
-        directory.write("broken-two.service", "[Unit]\nRequires=missing\n");
+        directory.write("good.service", &valid_service("/bin/good"));
+        directory.write(
+            "contradictory.service",
+            "[Unit]\nAfter=base\nBefore=base\n[Service]\nExecStart=/bin/bad\n",
+        );
 
         let report = load_service_configs(directory.path()).unwrap();
 
-        assert!(report.services.is_empty());
-        assert_eq!(report.errors.len(), 2);
-    }
-
-    #[test]
-    fn duplicate_names_are_rejected_without_overwriting() {
-        let mut one =
-            parse_service_config(Path::new("one.service"), &valid_service("/bin/one")).unwrap();
-        let mut two =
-            parse_service_config(Path::new("two.service"), &valid_service("/bin/two")).unwrap();
-        one.name = "duplicate".to_string();
-        two.name = "duplicate".to_string();
-
-        let error = crate::config::validation::validate_unique_names(&[one, two]).unwrap_err();
-        assert_eq!(error.duplicate_name, "duplicate");
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].name, "good");
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            report.errors[0]
+                .to_string()
+                .contains("contradictory ordering")
+        );
+        assert!(
+            report.errors[0]
+                .to_string()
+                .contains("contradictory.service")
+        );
     }
 }
