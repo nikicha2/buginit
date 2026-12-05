@@ -365,9 +365,9 @@ impl StartupCoordinator {
                 .chain(std::iter::once(incoming_relationship).flatten())
                 .collect::<Vec<_>>();
             let mandatory_cycle = !cycle_relationships.is_empty()
-                && cycle_relationships
+                && !cycle_relationships
                     .iter()
-                    .all(|relationship| *relationship == RelationshipType::Requires);
+                    .any(|relationship| *relationship == RelationshipType::Wants);
 
             if !mandatory_cycle {
                 return Ok(TraversalOutcome::Deferred);
@@ -387,6 +387,33 @@ impl StartupCoordinator {
         }
 
         visiting.push((config_index, incoming_relationship));
+
+        for &predecessor_index in &self.startup_order {
+            if predecessor_index == config_index
+                || !self.graph.ordering[predecessor_index].contains(&config_index)
+            {
+                continue;
+            }
+
+            let predecessor = &self.configurations[predecessor_index];
+            if !registry.is_pending(&predecessor.name) {
+                continue;
+            }
+
+            let outcome = self.start_config_with(
+                predecessor_index,
+                Some(RelationshipType::After),
+                lookup,
+                registry,
+                spawn,
+                visiting,
+            )?;
+
+            if outcome == TraversalOutcome::Deferred || registry.is_pending(&predecessor.name) {
+                visiting.pop();
+                return Ok(TraversalOutcome::Deferred);
+            }
+        }
 
         for required_name in &service.startup.requires {
             if let Some(&required_index) = lookup.get(required_name) {
@@ -1046,5 +1073,185 @@ mod tests {
         assert_eq!(attempts, vec!["database".to_string(), "api".to_string()]);
         assert_eq!(registry.states()["api"], process::ServiceState::Ready);
         assert_eq!(registry.states()["worker"], process::ServiceState::Failed);
+    }
+
+    #[test]
+    fn recursive_requires_respects_after_predecessor() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &[], &[], &[]),
+            relationship_service("database", &[], &[], &["storage"], &[]),
+            relationship_service("storage", &[], &[], &[], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(850))
+        })
+        .unwrap();
+
+        assert_eq!(
+            attempts,
+            vec![
+                "storage".to_string(),
+                "database".to_string(),
+                "api".to_string()
+            ]
+        );
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn recursive_wants_respects_after_predecessor() {
+        let configurations = vec![
+            relationship_service("api", &[], &["database"], &[], &[]),
+            relationship_service("database", &[], &[], &["storage"], &[]),
+            relationship_service("storage", &[], &[], &[], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(851))
+        })
+        .unwrap();
+
+        let storage = attempts.iter().position(|name| name == "storage").unwrap();
+        let database = attempts.iter().position(|name| name == "database").unwrap();
+        let api = attempts.iter().position(|name| name == "api").unwrap();
+        assert!(storage < database && storage < api);
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn recursive_traversal_respects_before_relationship() {
+        let configurations = vec![
+            relationship_service("api", &["first"], &[], &[], &[]),
+            relationship_service("first", &[], &[], &[], &["second"]),
+            relationship_service("second", &[], &[], &[], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(852))
+        })
+        .unwrap();
+
+        let first = attempts.iter().position(|name| name == "first").unwrap();
+        let second = attempts.iter().position(|name| name == "second").unwrap();
+        let api = attempts.iter().position(|name| name == "api").unwrap();
+        assert!(first < second);
+        assert!(first < api);
+        assert_eq!(attempts.iter().filter(|name| *name == "first").count(), 1);
+        assert_eq!(registry.states()["first"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["second"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn already_started_ordering_predecessor_is_not_started_again() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &[], &[], &[]),
+            relationship_service("database", &[], &[], &["storage"], &[]),
+            relationship_service("storage", &[], &[], &[], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(853))
+        })
+        .unwrap();
+
+        assert_eq!(attempts.iter().filter(|name| *name == "storage").count(), 1);
+        assert_eq!(
+            attempts.iter().filter(|name| *name == "database").count(),
+            1
+        );
+        assert_eq!(registry.states()["storage"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["database"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn combined_requires_and_after_cycle_reports_dependency_cycle() {
+        let configurations = vec![
+            relationship_service("a", &["b"], &[], &[], &[]),
+            relationship_service("b", &[], &[], &["a"], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let error = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(704))
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            StartupCoordinatorError::DependencyCycle { ref cycle }
+                if cycle.contains(&"a".to_string()) && cycle.contains(&"b".to_string())
+        ));
+        assert!(attempts.is_empty());
+        assert!(coordinator.ordering_cycle_members().is_empty());
+    }
+
+    #[test]
+    fn failed_ordering_predecessor_does_not_block_successor() {
+        let configurations = vec![
+            relationship_service("api", &[], &[], &["database"], &[]),
+            relationship_service("database", &[], &[], &[], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |service| {
+                if service.name == "database" {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "database failed"))
+                } else {
+                    Ok(705)
+                }
+            })
+        })
+        .unwrap();
+
+        assert_eq!(attempts, vec!["database".to_string(), "api".to_string()]);
+        assert_eq!(registry.states()["database"], process::ServiceState::Failed);
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
+    }
+
+    #[test]
+    fn recursive_traversal_handles_multiple_ordering_predecessors() {
+        let configurations = vec![
+            relationship_service("api", &["database"], &[], &[], &[]),
+            relationship_service("database", &[], &[], &["cache", "storage"], &[]),
+            relationship_service("cache", &[], &[], &[], &[]),
+            relationship_service("storage", &[], &[], &[], &[]),
+        ];
+
+        let coordinator = StartupCoordinator::prepare(&configurations).unwrap();
+        let mut attempts = Vec::new();
+        let registry = run_with(&coordinator, |service, registry| {
+            attempts.push(service.name.clone());
+            process::start_service_with(service, registry, |_service| Ok(706))
+        })
+        .unwrap();
+
+        let database = attempts.iter().position(|name| name == "database").unwrap();
+        let cache = attempts.iter().position(|name| name == "cache").unwrap();
+        let storage = attempts.iter().position(|name| name == "storage").unwrap();
+        assert!(cache < database);
+        assert!(storage < database);
+        assert_eq!(attempts.iter().filter(|name| *name == "cache").count(), 1);
+        assert_eq!(attempts.iter().filter(|name| *name == "storage").count(), 1);
+        assert_eq!(registry.states()["database"], process::ServiceState::Ready);
+        assert_eq!(registry.states()["api"], process::ServiceState::Ready);
     }
 }
