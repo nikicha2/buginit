@@ -9,6 +9,10 @@ fn try_command_for_service(service: &ServiceConfig) -> io::Result<Command> {
     let mut command = Command::new(&service.execution.program);
     command.args(&service.execution.args);
 
+    if let Some(working_directory) = &service.execution.working_directory {
+        command.current_dir(working_directory);
+    }
+
     for entry in &service.execution.environment {
         if let Some((name, value)) = entry.split_once('=') {
             command.env(name, value);
@@ -102,6 +106,17 @@ mod tests {
             std::process::id()
         ));
         fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn temp_directory(name: &str) -> std::path::PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "buginit-working-directory-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
         path
     }
 
@@ -258,6 +273,89 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains(&path.display().to_string()));
         assert!(error.to_string().contains("line 2"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn command_applies_working_directory() {
+        let directory = temp_directory("working-dir");
+        let mut service = service(vec![]);
+        service.execution.working_directory = Some(directory.clone());
+        service.execution.args = vec!["-c".to_string(), "pwd".to_string()];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("{}\n", directory.display()).as_bytes()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn command_fails_for_invalid_working_directory() {
+        let directory =
+            std::env::temp_dir().join(format!("buginit-invalid-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let mut service = service(vec![]);
+        service.execution.working_directory = Some(directory);
+
+        let error = try_command_for_service(&service)
+            .unwrap()
+            .spawn()
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn spawned_process_starts_in_configured_working_directory() {
+        let directory = temp_directory("valid");
+        let mut service = service(vec![]);
+        service.execution.working_directory = Some(directory.clone());
+        service.execution.args = vec!["-c".to_string(), "pwd".to_string()];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("{}\n", directory.display()).as_bytes()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn nonexistent_working_directory_prevents_spawn() {
+        let directory = std::env::temp_dir().join(format!(
+            "buginit-missing-working-directory-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let mut service = service(vec![]);
+        service.execution.working_directory = Some(directory);
+
+        let error = try_command_for_service(&service)
+            .unwrap()
+            .spawn()
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn file_working_directory_prevents_spawn() {
+        let path = temp_file("not-a-directory", "not a directory");
+        let mut service = service(vec![]);
+        service.execution.working_directory = Some(path.clone());
+
+        let error = try_command_for_service(&service)
+            .unwrap()
+            .spawn()
+            .unwrap_err();
+
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_file(path).unwrap();
     }
 }

@@ -125,7 +125,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** One path string, such as `WorkingDirectory=/var/lib/example`.
 - **Default:** No working directory. It is `None` in the stored configuration.
 - **Validation:** It may be specified only once. The value cannot be empty or contain a NUL character.
-- **Implementation status:** **Parsed and stored, runtime behavior not implemented.** The process starter does not call `current_dir` or otherwise apply this setting.
+- **Implementation status:** **Implemented.** The process starter calls `Command::current_dir` before spawning the child. A missing or invalid directory causes process spawn to fail and the service to be marked `Failed`.
 
 ### `[Service] Environment`
 
@@ -222,8 +222,7 @@ RestartLimit=3
 - `OnFailure=notify clean-up` is stored and validated, but its runtime activation behavior is not implemented.
 - `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it.
 - `ExecStart` invokes `/usr/bin/example` with `--verbose`, `--port`, and `8080` as arguments. The quoted `8080` remains a single argument.
-- `WorkingDirectory` and the environment settings are accepted and stored, but the process starter does not apply them yet.
-- `EnvironmentFile` stores `/etc/example/environment` and `/etc/example/local`; the files are not loaded yet.
+- `WorkingDirectory` is applied to the child process. The environment settings are accepted and stored; `Environment` is applied to the child, while `EnvironmentFile` is loaded before spawn.
 - `Restart=on-failure`, `RestartSec=5s`, and `RestartLimit=3` are parsed and validated, but Buginit does not currently restart processes or delay or count restarts.
 
 ## Configuration loading
@@ -253,7 +252,7 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | `[Unit] OnFailure` | **Parsed and stored, runtime behavior not implemented** — no failure activation effect. |
 | `[Service] Type` | **Partially implemented** — `simple` reaches `Ready`; `notify` is rejected as unsupported. |
 | `[Service] ExecStart` | **Implemented** — executable and arguments are parsed and passed to `Command`. |
-| `[Service] WorkingDirectory` | **Parsed and stored, runtime behavior not implemented** — not applied to the child process. |
+| `[Service] WorkingDirectory` | **Implemented** — applied with `Command::current_dir`; missing or invalid directories make spawn fail. |
 | `[Service] Environment` | **Parsed and validated, runtime behavior implemented** — added to the child environment. |
 | `[Service] EnvironmentFile` | **Implemented** — files are read, later files override earlier files, and file settings override `Environment=` assignments. |
 | `[Service] Restart` | **Parsed and validated, runtime behavior not implemented** — no automatic restart. |
@@ -266,6 +265,5 @@ The current implementation intentionally leaves these behaviors for future work:
 
 - `OnFailure` activation;
 - `notify` readiness semantics;
-- applying `WorkingDirectory`, `Environment`, and `EnvironmentFile` to child processes;
 - interpreting `Restart`, `RestartSec`, and `RestartLimit` to perform supervised restarts; and
 - enforcing a meaningful restart count limit or restart time window.
