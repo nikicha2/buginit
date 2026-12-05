@@ -1,9 +1,11 @@
 use std::io;
+use std::path::Path;
 use std::process::Command;
 
 use crate::config::ServiceConfig;
+use crate::process::environment::load_environment_file;
 
-fn command_for_service(service: &ServiceConfig) -> Command {
+fn try_command_for_service(service: &ServiceConfig) -> io::Result<Command> {
     let mut command = Command::new(&service.execution.program);
     command.args(&service.execution.args);
 
@@ -13,11 +15,44 @@ fn command_for_service(service: &ServiceConfig) -> Command {
         }
     }
 
-    command
+    // EnvironmentFile values are applied after Environment assignments because
+    // systemd-compatible precedence makes later sources override earlier ones.
+    for configured_path in &service.execution.environment_file {
+        let path_text = configured_path.to_string_lossy();
+        let (optional, path_text) = if let Some(path_text) = path_text.strip_prefix('-') {
+            (true, path_text)
+        } else {
+            (false, path_text.as_ref())
+        };
+        let path = Path::new(path_text);
+
+        match load_environment_file(path) {
+            Ok(variables) => {
+                for (name, value) in variables {
+                    command.env(name, value);
+                }
+            }
+            Err(error) if optional => {
+                let unreadable = error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::PermissionDenied
+                    || error.kind() == io::ErrorKind::IsADirectory
+                    || error
+                        .to_string()
+                        .starts_with("failed to read EnvironmentFile");
+                if unreadable {
+                    continue;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(command)
 }
 
 pub(super) fn start_service(service: &ServiceConfig) -> io::Result<u32> {
-    let child = command_for_service(service).spawn()?;
+    let child = try_command_for_service(service)?.spawn()?;
 
     Ok(child.id())
 }
@@ -26,6 +61,10 @@ pub(super) fn start_service(service: &ServiceConfig) -> io::Result<u32> {
 mod tests {
     use super::*;
     use crate::config::{ExecutionConfig, ServiceType, StartupConfig, SupervisionConfig};
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
     fn service(environment: Vec<String>) -> ServiceConfig {
         ServiceConfig {
@@ -56,6 +95,16 @@ mod tests {
         }
     }
 
+    fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "buginit-environment-{name}-{}-{id}",
+            std::process::id()
+        ));
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
     #[test]
     fn spawned_process_receives_multiple_environment_variables() {
         let service = service(vec![
@@ -64,7 +113,7 @@ mod tests {
             "WITH_EQUALS=value=with=equals".to_string(),
         ]);
 
-        let output = command_for_service(&service).output().unwrap();
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
 
         assert!(output.status.success());
         assert_eq!(output.stdout, b"one|two|value=with=equals");
@@ -73,14 +122,142 @@ mod tests {
     #[test]
     fn duplicate_environment_variable_uses_last_value() {
         let mut service = service(vec!["FIRST=first".to_string(), "FIRST=second".to_string()]);
-        service.execution.args = vec![
-            "-c".to_string(),
-            "printf '%s' \"$FIRST\"".to_string(),
-        ];
+        service.execution.args = vec!["-c".to_string(), "printf '%s' \"$FIRST\"".to_string()];
 
-        let output = command_for_service(&service).output().unwrap();
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
 
         assert!(output.status.success());
         assert_eq!(output.stdout, b"second");
+    }
+
+    #[test]
+    fn environment_file_loads_multiple_variables() {
+        let path = temp_file(
+            "multiple",
+            "FIRST=from-file\nSECOND=second-file\nWITH_EQUALS=a=b=c\n",
+        );
+        let mut service = service(vec![]);
+        service.execution.environment_file = vec![path.clone()];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"from-file|second-file|a=b=c");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn later_environment_file_overrides_earlier_file() {
+        let first = temp_file("first", "FIRST=first-file\nSECOND=from-first\n");
+        let second = temp_file("second", "FIRST=second-file\n");
+        let mut service = service(vec![]);
+        service.execution.environment_file = vec![first.clone(), second.clone()];
+        service.execution.args = vec![
+            "-c".to_string(),
+            "printf '%s|%s' \"$FIRST\" \"$SECOND\"".to_string(),
+        ];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"second-file|from-first");
+        fs::remove_file(first).unwrap();
+        fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn environment_file_overrides_environment_assignment() {
+        let path = temp_file("precedence", "FIRST=from-file\n");
+        let mut service = service(vec!["FIRST=from-environment".to_string()]);
+        service.execution.environment_file = vec![path.clone()];
+        service.execution.args = vec!["-c".to_string(), "printf '%s' \"$FIRST\"".to_string()];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"from-file");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn missing_required_environment_file_returns_error() {
+        let mut service = service(vec![]);
+        let path = std::env::temp_dir().join(format!(
+            "buginit-missing-environment-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        service.execution.environment_file = vec![path];
+
+        let error = try_command_for_service(&service).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn missing_optional_environment_file_is_ignored() {
+        let mut service = service(vec![]);
+        let path = std::env::temp_dir().join(format!(
+            "buginit-missing-optional-environment-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        service.execution.environment_file =
+            vec![std::path::PathBuf::from(format!("-{}", path.display()))];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn environment_file_supports_quoted_and_comment_lines() {
+        let path = temp_file(
+            "quoted",
+            "# comment\n; comment\nFIRST=\"from_file\"\nSECOND='second_value'\n",
+        );
+        let mut service = service(vec![]);
+        service.execution.environment_file = vec![path.clone()];
+        service.execution.args = vec![
+            "-c".to_string(),
+            "printf '%s|%s' \"$FIRST\" \"$SECOND\"".to_string(),
+        ];
+
+        let output = try_command_for_service(&service).unwrap().output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"from_file|second_value");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unreadable_environment_file_returns_error() {
+        let path = std::env::temp_dir().join(format!(
+            "buginit-environment-directory-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let mut service = service(vec![]);
+        service.execution.environment_file = vec![path.clone()];
+
+        let error = try_command_for_service(&service).unwrap_err();
+
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_optional_environment_file_still_returns_error() {
+        let path = temp_file("optional-malformed", "FIRST=valid\nmalformed line\n");
+        let mut service = service(vec![]);
+        service.execution.environment_file =
+            vec![Path::new(&format!("-{}", path.display())).to_path_buf()];
+
+        let error = try_command_for_service(&service).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("line 2"));
+        fs::remove_file(path).unwrap();
     }
 }

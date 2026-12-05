@@ -142,7 +142,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 - **Default:** No extra environment entries.
 - **Validation:** An entry cannot be empty or lack `=`. The variable name must begin with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`. These entries do not support shell expansion.
-- **Implementation status:** **Parsed and validated, runtime behavior not implemented.** The process starter does not add these assignments to the child process environment.
+- **Implementation status:** **Implemented.** The process starter adds these assignments to the child process environment.
 
 ### `[Service] EnvironmentFile`
 
@@ -151,7 +151,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** One or more whitespace-separated path strings, for example `EnvironmentFile=/etc/example/environment /etc/example/local`. It may also be repeated on multiple lines.
 - **Default:** No environment files.
 - **Validation:** The whole attribute value cannot be empty. Every path item must be non-empty and cannot contain a NUL character. Paths containing spaces are not supported because the parser splits items by whitespace.
-- **Implementation status:** **Parsed and stored, runtime behavior not implemented.** Buginit does not read these files or add their values to the process environment.
+- **Implementation status:** **Implemented.** Buginit reads newline-separated `NAME=value` entries before spawning. Blank lines and comment lines beginning with `#` or `;` are ignored. A dash-prefixed path (`-/path`) is optional. Later environment files override earlier files, and file settings override `Environment=` assignments.
 
 ### `[Service] Restart`
 
@@ -254,8 +254,8 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | `[Service] Type` | **Partially implemented** — `simple` reaches `Ready`; `notify` is rejected as unsupported. |
 | `[Service] ExecStart` | **Implemented** — executable and arguments are parsed and passed to `Command`. |
 | `[Service] WorkingDirectory` | **Parsed and stored, runtime behavior not implemented** — not applied to the child process. |
-| `[Service] Environment` | **Parsed and validated, runtime behavior not implemented** — not added to the child environment. |
-| `[Service] EnvironmentFile` | **Parsed and stored, runtime behavior not implemented** — files are not read. |
+| `[Service] Environment` | **Parsed and validated, runtime behavior implemented** — added to the child environment. |
+| `[Service] EnvironmentFile` | **Implemented** — files are read, later files override earlier files, and file settings override `Environment=` assignments. |
 | `[Service] Restart` | **Parsed and validated, runtime behavior not implemented** — no automatic restart. |
 | `[Service] RestartSec` | **Parsed and validated, runtime behavior not implemented** — no restart delay. |
 | `[Service] RestartLimit` | **Parsed and validated, runtime behavior not implemented** — no restart count enforcement. |
