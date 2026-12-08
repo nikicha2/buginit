@@ -358,4 +358,53 @@ mod tests {
         assert_ne!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn working_directory_does_not_alter_absolute_executable_path() {
+        let directory = temp_directory("absolute-executable");
+        let mut service = service(vec![]);
+        service.execution.program = "/bin/sh".to_string();
+        service.execution.working_directory = Some(directory.clone());
+        service.execution.args = vec!["-c".to_string(), "pwd".to_string()];
+
+        let mut command = try_command_for_service(&service).unwrap();
+
+        assert_eq!(command.get_program(), "/bin/sh");
+        assert_eq!(command.get_current_dir(), Some(directory.as_path()));
+
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("{}\n", directory.display()).as_bytes()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn working_directory_does_not_alter_relative_executable_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temp_directory("relative-executable");
+        let executable = directory.join("helper");
+        fs::write(&executable, "#!/bin/sh\nprintf 'relative-ok'\n").unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+
+        let mut service = service(vec![]);
+        service.execution.program = "./helper".to_string();
+        service.execution.args = vec![];
+        service.execution.working_directory = Some(directory.clone());
+
+        let mut command = try_command_for_service(&service).unwrap();
+
+        assert_eq!(command.get_program(), "./helper");
+        assert_eq!(command.get_current_dir(), Some(directory.as_path()));
+
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"relative-ok");
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
