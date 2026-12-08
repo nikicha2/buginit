@@ -121,37 +121,90 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 ### `[Service] WorkingDirectory`
 
 - **Section:** `[Service]`
-- **Purpose:** Records the directory in which the service process should run.
-- **Format:** One path string, such as `WorkingDirectory=/var/lib/example`.
-- **Default:** No working directory. It is `None` in the stored configuration.
+- **Purpose:** Sets the working directory of the spawned service process.
+- **Format:** One path string:
+
+  ```ini
+  [Service]
+  WorkingDirectory=/var/lib/my-application
+  ExecStart=/usr/bin/my-application
+  ```
+
+- **Default:** No working directory is configured. The child is then spawned with the process starter's normal working directory.
 - **Validation:** It may be specified only once. The value cannot be empty or contain a NUL character.
-- **Implementation status:** **Implemented.** The process starter calls `Command::current_dir` before spawning the child. A missing or invalid directory causes process spawn to fail and the service to be marked `Failed`.
+- **Implementation status:** **Implemented.** Before spawning the child, Buginit passes the configured path to `Command::current_dir`. If the directory does not exist or cannot be accessed, process spawn fails and the service is marked `Failed`. This also applies if the path exists but is not a usable directory. The service is therefore not started successfully while `WorkingDirectory` points to an invalid location.
 
 ### `[Service] Environment`
 
 - **Section:** `[Service]`
-- **Purpose:** Adds environment variable assignments for the service.
+- **Purpose:** Adds environment variable assignments to the environment passed to the service process.
 - **Format:** Repeat the attribute once per variable:
 
   ```ini
-  Environment=MODE=production
-  Environment=LOG_LEVEL=debug
+  [Service]
+  Environment=PORT=8080
+  Environment=DEBUG=true
   ```
 
-  Each entry must use `NAME=value`. The value may contain additional `=` characters, as in `URL=a=b=c`. Multiple entries are kept in declaration order.
+  Each entry must use `NAME=value`. The value may contain additional `=` characters, such as `URL=https://example.test?a=b`. Values are not interpreted or expanded by a shell.
 
-- **Default:** No extra environment entries.
-- **Validation:** An entry cannot be empty or lack `=`. The variable name must begin with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`. These entries do not support shell expansion.
-- **Implementation status:** **Implemented.** The process starter adds these assignments to the child process environment.
+- **Default:** No additional variables are configured. Environment variables inherited by Buginit remain available unless an assignment with the same name overrides them.
+- **Validation:** An entry cannot be empty or lack `=`. The variable name must begin with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`. For example, `PORT=8080`, `_PRIVATE=1`, and `EMPTY=` are valid. Names such as `9PORT` or `BAD-NAME` are rejected.
+- **Implementation status:** **Implemented.** Buginit adds each assignment to the child process environment with `Command::env`. Multiple assignments are retained and all are passed to the spawned process. If the same variable is assigned more than once, the last assignment for that variable wins. Configured assignments override inherited variables with the same name, while inherited variables with unrelated names remain available.
 
 ### `[Service] EnvironmentFile`
 
 - **Section:** `[Service]`
-- **Purpose:** Records files from which environment variables should be loaded.
-- **Format:** One or more whitespace-separated path strings, for example `EnvironmentFile=/etc/example/environment /etc/example/local`. It may also be repeated on multiple lines.
-- **Default:** No environment files.
-- **Validation:** The whole attribute value cannot be empty. Every path item must be non-empty and cannot contain a NUL character. Paths containing spaces are not supported because the parser splits items by whitespace.
-- **Implementation status:** **Implemented.** Buginit reads newline-separated `NAME=value` entries before spawning. Blank lines and comment lines beginning with `#` or `;` are ignored. A dash-prefixed path (`-/path`) is optional. Later environment files override earlier files, and file settings override `Environment=` assignments.
+- **Purpose:** Loads environment variables from one or more external files and adds them to the service process environment.
+- **Format:** Specify one or more whitespace-separated paths on an attribute line, and/or repeat the attribute:
+
+  ```ini
+  [Service]
+  EnvironmentFile=/etc/buginit/application.env
+  ```
+
+  A complete environment file can look like this:
+
+  ```bash
+  SECRET=my-super-secret
+  PORT=8080
+  ```
+
+  Files are plain text. Supported lines use `KEY=VALUE` assignments. The parser:
+
+  - trims surrounding whitespace from variable names and values;
+  - supports values containing spaces, for example `DESCRIPTION=application server`;
+  - strips a matching pair of surrounding single or double quotes, for example `NAME='application server'` or `NAME="application server"`;
+  - supports additional `=` characters in a value by splitting only at the first `=`, for example `URL=a=b=c`;
+  - accepts empty values, such as `NAME=`;
+  - ignores empty lines and comment lines whose trimmed line begins with `#` or `;`.
+
+- **Default:** No environment files are loaded.
+- **Validation:** The whole attribute value cannot be empty. Every path item must be non-empty and cannot contain a NUL character. Paths containing whitespace are not supported because the parser splits the value by whitespace. Variable names in each file must begin with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`. A line that has no `=` separator is malformed. Any invalid assignment or invalid variable name rejects the environment file.
+- **Implementation status:** **Implemented.** Buginit reads and parses each file before spawning the child process. The variables become available to the spawned process and can be used by explicitly invoked shells or other programs that read environment variables.
+
+  Environment files are processed in declaration order: items on a repeated or shared `EnvironmentFile` line are kept in order, and later files override earlier files for duplicate names. Environment-file settings are applied after `Environment=` assignments, so file values override `Environment` values for the same variable:
+
+  ```ini
+  [Service]
+  Environment=PORT=8080
+  EnvironmentFile=/etc/buginit/application.env
+  ```
+
+  Prefix a path with `-` to make that file optional:
+
+  ```ini
+  [Service]
+  EnvironmentFile=-/etc/buginit/application.env
+  ```
+
+  A missing or unreadable optional file is ignored, so it does not prevent service startup. Invalid contents in an optional file, including malformed assignments and invalid variable names, still produce an error. Missing or unreadable required files prevent the service from starting.
+
+  **Shell and expansion behavior:** Buginit does not execute an environment file as a shell script. Shell variable expansion and command substitution are not performed when parsing the file. To expand a variable in a command, explicitly start a shell:
+
+  ```ini
+  ExecStart=/bin/busybox sh -c 'echo "Secret: $SECRET"'
+  ```
 
 ### `[Service] Restart`
 
@@ -187,6 +240,27 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Default:** No restart limit is stored when omitted. No runtime behavior is implemented regardless of this setting.
 - **Validation:** It must parse as a Rust `u32`. It may be specified only once and requires `Restart`. Zero is valid and represents zero permitted restart attempts. Runtime enforcement is not yet implemented; the source's validation tests currently confirm only that the field is accepted with a valid policy and that it is rejected in the absence of one. There is no implemented interpretation of `0` or other numeric values.
 - **Implementation status:** **Parsed and validated, runtime behavior not implemented.** Buginit does not track or enforce restart counts.
+
+## Runtime configuration example
+
+The following configuration applies a working directory, direct environment assignments, an environment file, and a shell command to a service:
+
+```ini
+[Service]
+WorkingDirectory=/var/lib/application
+Environment=PORT=8080
+EnvironmentFile=/etc/buginit/application.env
+ExecStart=/bin/busybox sh -c 'echo "Application started with secret: $SECRET"'
+```
+
+With `/etc/buginit/application.env` containing:
+
+```bash
+SECRET=my-super-secret
+PORT=8080
+```
+
+Buginit starts the process in `/var/lib/application`, adds `PORT=8080`, loads `SECRET` and `PORT` from the file, and then runs the BusyBox shell command. The environment-file value for `PORT` would override the direct `Environment=PORT=8080` assignment if it were different.
 
 ## Complete example
 
