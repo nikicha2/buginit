@@ -561,7 +561,8 @@ impl StartupCoordinator {
                 if !registry.has_reached_ready(&required.name) {
                     match registry.state(&required.name) {
                         Some(process::ServiceState::Pending)
-                        | Some(process::ServiceState::Starting) => {
+                        | Some(process::ServiceState::Starting)
+                        | Some(process::ServiceState::Restarting) => {
                             visiting.pop();
                             return Ok(TraversalOutcome::Deferred);
                         }

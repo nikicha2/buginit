@@ -3,6 +3,7 @@ mod service_starter;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    time::Instant,
 };
 
 use crate::config::ServiceConfig;
@@ -39,8 +40,15 @@ pub(crate) enum ServiceState {
     Pending,
     Starting,
     Ready,
+    Restarting,
     Failed,
     Exited(ProcessExit),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScheduledRestart {
+    pub(crate) due: Instant,
+    pub(crate) counts_as_unsuccessful_attempt: bool,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +56,8 @@ pub(crate) struct ServiceRegistry {
     states: HashMap<String, ServiceState>,
     pid_to_service: HashMap<libc::pid_t, String>,
     reached_ready: HashSet<String>,
+    restart_counts: HashMap<String, usize>,
+    scheduled_restarts: HashMap<String, ScheduledRestart>,
 }
 
 impl ServiceRegistry {
@@ -86,10 +96,80 @@ impl ServiceRegistry {
             .insert(service_name.to_string(), ServiceState::Failed);
     }
 
+    pub(crate) fn mark_restarting(&mut self, service_name: &str) {
+        self.states
+            .insert(service_name.to_string(), ServiceState::Restarting);
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_starting(&mut self, service_name: &str) {
         self.states
             .insert(service_name.to_string(), ServiceState::Starting);
+    }
+
+    pub(crate) fn restart_count(&self, service_name: &str) -> usize {
+        self.restart_counts.get(service_name).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn increment_restart_count(&mut self, service_name: &str) {
+        let count = self
+            .restart_counts
+            .entry(service_name.to_string())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn reset_restart_count(&mut self, service_name: &str) {
+        self.restart_counts.insert(service_name.to_string(), 0);
+    }
+
+    pub(crate) fn schedule_restart(
+        &mut self,
+        service_name: &str,
+        scheduled: ScheduledRestart,
+    ) -> bool {
+        if self.scheduled_restarts.contains_key(service_name) {
+            return false;
+        }
+
+        self.scheduled_restarts
+            .insert(service_name.to_string(), scheduled);
+        self.mark_restarting(service_name);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_scheduled_restart(&self, service_name: &str) -> bool {
+        self.scheduled_restarts.contains_key(service_name)
+    }
+
+    pub(crate) fn cancel_scheduled_restart(&mut self, service_name: &str) {
+        self.scheduled_restarts.remove(service_name);
+    }
+
+    pub(crate) fn next_scheduled_restart(&self) -> Option<Instant> {
+        self.scheduled_restarts
+            .values()
+            .map(|scheduled| scheduled.due)
+            .min()
+    }
+
+    pub(crate) fn take_due_restarts(&mut self, now: Instant) -> Vec<(String, ScheduledRestart)> {
+        let names: Vec<String> = self
+            .scheduled_restarts
+            .iter()
+            .filter(|(_name, scheduled)| scheduled.due <= now)
+            .map(|(name, _scheduled)| name.clone())
+            .collect();
+
+        names
+            .into_iter()
+            .filter_map(|name| {
+                self.scheduled_restarts
+                    .remove(&name)
+                    .map(|scheduled| (name, scheduled))
+            })
+            .collect()
     }
 
     pub(crate) fn associate_pid(&mut self, pid: libc::pid_t, service_name: String) {

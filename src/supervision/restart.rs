@@ -7,13 +7,21 @@ pub fn should_restart(policy: Option<RestartPolicy>, exit: &ProcessExit) -> bool
     match policy {
         None => false,
         Some(RestartPolicy::Always) => true,
-        Some(RestartPolicy::OnFailure) => !matches!(exit, ProcessExit::Normal(0)),
+        Some(RestartPolicy::OnFailure) => !is_successful_exit(exit),
     }
+}
+
+/// Returns `true` if the process exit status indicates a successful exit.
+///
+/// A process is considered to have exited successfully if it terminated normally
+/// with an exit code of 0.
+pub fn is_successful_exit(exit: &ProcessExit) -> bool {
+    matches!(exit, ProcessExit::Normal(0))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_restart;
+    use super::{is_successful_exit, should_restart};
     use crate::{config::RestartPolicy, process::ProcessExit};
 
     #[test]
@@ -80,5 +88,27 @@ mod tests {
             Some(RestartPolicy::OnFailure),
             &unknown_exit
         ));
+    }
+
+    #[test]
+    fn successful_exit_is_recognized() {
+        assert!(is_successful_exit(&ProcessExit::Normal(0)));
+    }
+
+    #[test]
+    fn unsuccessful_exit_is_recognized() {
+        assert!(!is_successful_exit(&ProcessExit::Normal(1)));
+    }
+
+    #[test]
+    fn signal_exit_is_recognized_as_unsuccessful() {
+        let signaled_exit = ProcessExit::Signaled(libc::SIGTERM);
+        assert!(!is_successful_exit(&signaled_exit));
+    }
+
+    #[test]
+    fn unknown_exit_status_is_recognized_as_unsuccessful() {
+        let unknown_exit = ProcessExit::Unknown(0);
+        assert!(!is_successful_exit(&unknown_exit));
     }
 }
