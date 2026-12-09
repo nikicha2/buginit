@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
-    ConfigError, ExecutionConfig, RestartPolicy, ServiceConfig, ServiceType, StartupConfig,
-    SupervisionConfig,
+    ConfigError, EnvironmentFile, ExecutionConfig, RestartPolicy, ServiceConfig, ServiceType,
+    StartupConfig, SupervisionConfig,
 };
 
 /// Parse the contents of one service unit file.
@@ -207,7 +207,12 @@ pub(crate) fn parse_service_config(
                     );
                 }
                 for item in value.split_whitespace() {
-                    environment_file.push(parse_path(item, path, line_number, key)?);
+                    environment_file.push(parse_environment_file_path(
+                        item,
+                        path,
+                        line_number,
+                        key,
+                    )?);
                 }
             }
             ("Service", "Restart") => {
@@ -527,6 +532,51 @@ fn trim_exec_start_value(value: &str) -> &str {
     }
 
     &value[..end]
+}
+
+fn parse_environment_file_path(
+    value: &str,
+    path: &Path,
+    line: usize,
+    attribute: &str,
+) -> Result<EnvironmentFile, ConfigError> {
+    let (optional, path_text) = if let Some(path_text) = value.strip_prefix('-') {
+        (true, path_text)
+    } else {
+        (false, value)
+    };
+
+    if optional && path_text.is_empty() {
+        return parse_error(
+            path,
+            line,
+            format!("invalid value '-' for [Service] {attribute} (missing path)"),
+        );
+    }
+
+    if path_text.is_empty() {
+        return parse_error(
+            path,
+            line,
+            format!("invalid value '' for [Service] {attribute}"),
+        );
+    }
+
+    reject_nul(path_text, path, line, &format!("[Service] {attribute}"))?;
+
+    let parsed_path = PathBuf::from(path_text);
+    if !parsed_path.is_absolute() {
+        return parse_error(
+            path,
+            line,
+            format!("invalid value '{value}' for [Service] {attribute} (path must be absolute)"),
+        );
+    }
+
+    Ok(EnvironmentFile {
+        path: parsed_path,
+        optional,
+    })
 }
 
 #[cfg(test)]
@@ -858,6 +908,42 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
                 error.to_string().contains(expected),
                 "expected '{expected}', got '{error}'"
             );
+        }
+    }
+
+    #[test]
+    fn parses_optional_environment_file_and_preserves_path() {
+        let config = parse(
+            "example.service",
+            "[Service]\nExecStart=/bin/true\nEnvironmentFile=-/etc/example/environment\n",
+        )
+        .unwrap();
+
+        assert_eq!(config.execution.environment_file.len(), 1);
+        assert_eq!(
+            config.execution.environment_file[0].path,
+            PathBuf::from("/etc/example/environment")
+        );
+        assert!(config.execution.environment_file[0].optional);
+    }
+
+    #[test]
+    fn rejects_bare_optional_environment_file_marker() {
+        let error = parse(
+            "example.service",
+            "[Service]\nExecStart=/bin/true\nEnvironmentFile=-\n",
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("missing path"));
+    }
+
+    #[test]
+    fn rejects_relative_required_and_optional_environment_files() {
+        for value in ["relative/env", "-relative/env"] {
+            let contents = format!("[Service]\nExecStart=/bin/true\nEnvironmentFile={value}\n");
+            let error = parse("example.service", &contents).unwrap_err();
+            assert!(error.to_string().contains("path must be absolute"));
         }
     }
 }
