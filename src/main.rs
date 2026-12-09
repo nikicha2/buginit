@@ -4,6 +4,7 @@ mod event_loop;
 mod process;
 mod startup;
 mod startup_graph;
+mod supervision;
 
 use std::sync::mpsc;
 
