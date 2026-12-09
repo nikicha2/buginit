@@ -12,7 +12,7 @@ pub mod validation;
 mod tests;
 
 pub(crate) use error::ConfigError;
-pub(crate) use execution::ExecutionConfig;
+pub(crate) use execution::{EnvironmentFile, ExecutionConfig};
 pub(crate) use service::ServiceConfig;
 pub(crate) use startup::StartupConfig;
 pub(crate) use supervision::{RestartPolicy, ServiceType, SupervisionConfig};

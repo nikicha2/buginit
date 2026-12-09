@@ -306,4 +306,25 @@ mod tests {
         assert_eq!(registry.states()["worker"], ServiceState::Failed);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
+
+    #[test]
+    fn invalid_working_directory_reports_path_and_transitions_to_failed() {
+        let directory = std::env::temp_dir().join(format!(
+            "buginit-starter-missing-working-directory-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+
+        let mut service = service("worker");
+        service.execution.program = "/bin/sh".to_string();
+        service.execution.working_directory = Some(directory.clone());
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+
+        let error = start_service(&service, &mut registry).unwrap_err();
+
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("WorkingDirectory"));
+        assert!(error.to_string().contains(&directory.display().to_string()));
+    }
 }
