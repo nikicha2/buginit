@@ -1,4 +1,6 @@
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::Command;
 
 use crate::config::ServiceConfig;
@@ -47,8 +49,35 @@ fn try_command_for_service(service: &ServiceConfig) -> io::Result<Command> {
     Ok(command)
 }
 
+fn check_working_directory(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return fs::metadata(path).map(|_| ());
+    }
+
+    fs::metadata(path.join(".")).map(|_| ())
+}
+
+fn map_spawn_error(service: &ServiceConfig, error: io::Error) -> io::Error {
+    if let Some(working_directory) = &service.execution.working_directory
+        && let Err(directory_error) = check_working_directory(working_directory)
+    {
+        return io::Error::new(
+            directory_error.kind(),
+            format!(
+                "failed to use WorkingDirectory '{}': {directory_error}",
+                working_directory.display()
+            ),
+        );
+    }
+
+    error
+}
+
 pub(super) fn start_service(service: &ServiceConfig) -> io::Result<u32> {
-    let child = try_command_for_service(service)?.spawn()?;
+    let mut command = try_command_for_service(service)?;
+    let child = command
+        .spawn()
+        .map_err(|error| map_spawn_error(service, error))?;
 
     Ok(child.id())
 }
@@ -60,7 +89,6 @@ mod tests {
         EnvironmentFile, ExecutionConfig, ServiceConfig, ServiceType, StartupConfig,
         SupervisionConfig,
     };
-    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -112,7 +140,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
-        path
+        fs::canonicalize(&path).unwrap()
     }
 
     fn environment_file(path: std::path::PathBuf, optional: bool) -> EnvironmentFile {
@@ -319,39 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn command_applies_working_directory() {
-        let directory = temp_directory("working-dir");
-        let mut service = service(vec![]);
-        service.execution.working_directory = Some(directory.clone());
-        service.execution.args = vec!["-c".to_string(), "pwd".to_string()];
-
-        let output = try_command_for_service(&service).unwrap().output().unwrap();
-
-        assert!(output.status.success());
-        assert_eq!(
-            output.stdout,
-            format!("{}\n", directory.display()).as_bytes()
-        );
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn command_fails_for_invalid_working_directory() {
-        let directory =
-            std::env::temp_dir().join(format!("buginit-invalid-dir-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        let mut service = service(vec![]);
-        service.execution.working_directory = Some(directory);
-
-        let error = try_command_for_service(&service)
-            .unwrap()
-            .spawn()
-            .unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
     fn spawned_process_starts_in_configured_working_directory() {
         let directory = temp_directory("valid");
         let mut service = service(vec![]);
@@ -376,14 +371,13 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&directory);
         let mut service = service(vec![]);
-        service.execution.working_directory = Some(directory);
+        service.execution.working_directory = Some(directory.clone());
 
-        let error = try_command_for_service(&service)
-            .unwrap()
-            .spawn()
-            .unwrap_err();
+        let error = start_service(&service).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("WorkingDirectory"));
+        assert!(error.to_string().contains(&directory.display().to_string()));
     }
 
     #[test]
@@ -392,13 +386,59 @@ mod tests {
         let mut service = service(vec![]);
         service.execution.working_directory = Some(path.clone());
 
-        let error = try_command_for_service(&service)
-            .unwrap()
-            .spawn()
-            .unwrap_err();
+        let error = start_service(&service).unwrap_err();
 
-        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        assert!(error.to_string().contains("WorkingDirectory"));
+        assert!(error.to_string().contains(&path.display().to_string()));
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_working_directory_prevents_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temp_directory("permission-denied");
+        let mut permissions = fs::metadata(&directory).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&directory, permissions).unwrap();
+
+        match check_working_directory(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            _ => {
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::remove_dir_all(&directory).unwrap();
+                return;
+            }
+        }
+
+        let mut service = service(vec![]);
+        service.execution.working_directory = Some(directory.clone());
+
+        let error = start_service(&service).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("WorkingDirectory"));
+        assert!(error.to_string().contains(&directory.display().to_string()));
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn valid_working_directory_with_missing_executable_preserves_spawn_error() {
+        let directory = temp_directory("valid-dir-missing-exe");
+        let mut service = service(vec![]);
+        service.execution.program = "/definitely/not/a/real/executable".to_string();
+        service.execution.args = vec![];
+        service.execution.working_directory = Some(directory.clone());
+
+        let error = start_service(&service).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!error.to_string().contains("WorkingDirectory"));
+        assert!(!error.to_string().contains(&directory.display().to_string()));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
