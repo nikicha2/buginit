@@ -180,7 +180,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   - ignores empty lines and comment lines whose trimmed line begins with `#` or `;`.
 
 - **Default:** No environment files are loaded.
-- **Validation:** The whole attribute value cannot be empty. Every path item must be non-empty and cannot contain a NUL character. Paths containing whitespace are not supported because the parser splits the value by whitespace. Variable names in each file must begin with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`. A line that has no `=` separator is malformed. Any invalid assignment or invalid variable name rejects the environment file.
+- **Validation:** The whole attribute value cannot be empty. Every path item must be non-empty, must be an absolute path (for optional entries, the path after `-` must be absolute), and cannot contain a NUL character. Paths containing whitespace are not supported because the parser splits the value by whitespace. Variable names in each file must begin with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`. A line that has no `=` separator is malformed. Any invalid assignment, invalid variable name, or NUL byte in a value rejects the environment file.
 - **Implementation status:** **Implemented.** Buginit reads and parses each file before spawning the child process. The variables become available to the spawned process and can be used by explicitly invoked shells or other programs that read environment variables.
 
   Environment files are processed in declaration order: items on a repeated or shared `EnvironmentFile` line are kept in order, and later files override earlier files for duplicate names. Environment-file settings are applied after `Environment=` assignments, so file values override `Environment` values for the same variable:
@@ -198,9 +198,9 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   EnvironmentFile=-/etc/buginit/application.env
   ```
 
-  A missing or unreadable optional file is ignored, so it does not prevent service startup. Invalid contents in an optional file, including malformed assignments and invalid variable names, still produce an error. Missing or unreadable required files prevent the service from starting.
+  A missing, permission-denied, or directory optional file (`NotFound`, `PermissionDenied`, or `IsADirectory`) is ignored, so it does not prevent service startup. Other read errors (such as non-UTF-8 contents) and invalid contents in an optional file (including malformed assignments, invalid variable names, and NUL bytes) still produce an error and prevent the service from starting. Missing or unreadable required files always prevent the service from starting.
 
-  **Shell and expansion behavior:** Buginit does not execute an environment file as a shell script. Shell variable expansion and command substitution are not performed when parsing the file. To expand a variable in a command, explicitly start a shell:
+  **Syntax limitations:** `EnvironmentFile` uses Buginit's simple `KEY=VALUE` format and is not a shell script. Shell variable expansion, command substitution, line continuation, and escape sequences inside quoted values are not supported. To expand a variable in a command, explicitly start a shell:
 
   ```ini
   ExecStart=/bin/busybox sh -c 'echo "Secret: $SECRET"'
@@ -327,7 +327,7 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | `[Service] Type` | **Partially implemented** — `simple` reaches `Ready`; `notify` is rejected as unsupported. |
 | `[Service] ExecStart` | **Implemented** — executable and arguments are parsed and passed to `Command`. |
 | `[Service] WorkingDirectory` | **Implemented** — applied with `Command::current_dir`; missing or invalid directories make spawn fail. |
-| `[Service] Environment` | **Parsed and validated, runtime behavior implemented** — added to the child environment. |
+| `[Service] Environment` | **Implemented** — added to the child environment. |
 | `[Service] EnvironmentFile` | **Implemented** — files are read, later files override earlier files, and file settings override `Environment=` assignments. |
 | `[Service] Restart` | **Parsed and validated, runtime behavior not implemented** — no automatic restart. |
 | `[Service] RestartSec` | **Parsed and validated, runtime behavior not implemented** — no restart delay. |
