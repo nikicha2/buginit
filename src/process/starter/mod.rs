@@ -96,6 +96,11 @@ impl ServiceRegistry {
         self.pid_to_service.insert(pid, service_name);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_pid_associated(&self, pid: libc::pid_t) -> bool {
+        self.pid_to_service.contains_key(&pid)
+    }
+
     pub(crate) fn handle_child_exit(
         &mut self,
         pid: libc::pid_t,
