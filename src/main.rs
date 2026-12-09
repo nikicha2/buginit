@@ -67,20 +67,12 @@ fn main() {
         .filter_map(|error| error.service_name.clone())
         .collect::<Vec<_>>();
 
-    match coordinator.start_services_with_failed(&failed_service_names) {
-        Ok(mut registry) => {
-            println!("Service states: {:?}", registry.states());
+    let mut registry = coordinator.initialize_registry(&failed_service_names);
+    println!("Service states: {:?}", registry.states());
 
-            drop(tx);
+    drop(tx);
 
-            event_loop::run(rx, &mut registry);
-        }
-        Err(error) => {
-            eprintln!("Buginit fatal startup error: {error}");
-            eprintln!("No service states will be reported. PID 1 will remain alive.");
-            keep_pid1_alive();
-        }
-    };
+    event_loop::run(rx, &coordinator, &mut registry);
 
     reaper_handle.close();
     if let Err(error) = reaper_thread.join() {

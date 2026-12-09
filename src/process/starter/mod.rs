@@ -1,6 +1,9 @@
 mod service_starter;
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use crate::config::ServiceConfig;
 
@@ -44,6 +47,7 @@ pub(crate) enum ServiceState {
 pub(crate) struct ServiceRegistry {
     states: HashMap<String, ServiceState>,
     pid_to_service: HashMap<libc::pid_t, String>,
+    reached_ready: HashSet<String>,
 }
 
 impl ServiceRegistry {
@@ -63,9 +67,29 @@ impl ServiceRegistry {
             .is_some_and(|state| *state == ServiceState::Ready)
     }
 
+    pub(crate) fn has_reached_ready(&self, service_name: &str) -> bool {
+        self.reached_ready.contains(service_name)
+    }
+
+    pub(crate) fn is_starting(&self, service_name: &str) -> bool {
+        self.states
+            .get(service_name)
+            .is_some_and(|state| *state == ServiceState::Starting)
+    }
+
+    pub(crate) fn state(&self, service_name: &str) -> Option<ServiceState> {
+        self.states.get(service_name).copied()
+    }
+
     pub(crate) fn mark_failed(&mut self, service_name: &str) {
         self.states
             .insert(service_name.to_string(), ServiceState::Failed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_starting(&mut self, service_name: &str) {
+        self.states
+            .insert(service_name.to_string(), ServiceState::Starting);
     }
 
     pub(crate) fn associate_pid(&mut self, pid: libc::pid_t, service_name: String) {
@@ -118,6 +142,7 @@ where
                 registry
                     .states
                     .insert(service.name.clone(), ServiceState::Ready);
+                registry.reached_ready.insert(service.name.clone());
                 Ok(pid as u32)
             }
             Err(_) => {
@@ -305,5 +330,24 @@ mod tests {
 
         assert_eq!(registry.states()["worker"], ServiceState::Failed);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn ready_service_preserves_historical_readiness_after_exit() {
+        let mut registry = ServiceRegistry::default();
+        let service = service("worker");
+
+        start_service_with(&service, &mut registry, |_service| Ok(4322)).unwrap();
+        assert!(registry.has_reached_ready("worker"));
+
+        assert_eq!(
+            registry.handle_child_exit(4322, 0),
+            Some(("worker".to_string(), ProcessExit::Normal(0)))
+        );
+        assert!(registry.has_reached_ready("worker"));
+        assert_eq!(
+            registry.states()["worker"],
+            ServiceState::Exited(ProcessExit::Normal(0))
+        );
     }
 }
