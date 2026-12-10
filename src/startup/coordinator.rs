@@ -669,6 +669,52 @@ impl StartupCoordinator {
             Ok(TraversalOutcome::Normal)
         }
     }
+
+    pub(crate) fn start_on_failure_target(
+        &self,
+        service_name: &str,
+        registry: &mut process::ServiceRegistry,
+    ) -> Result<bool, StartupCoordinatorError> {
+        self.start_on_failure_target_with_spawn(service_name, registry, &mut |service, registry| {
+            process::start_service(service, registry)
+        })
+    }
+
+    pub(crate) fn start_on_failure_target_with_spawn<F>(
+        &self,
+        service_name: &str,
+        registry: &mut process::ServiceRegistry,
+        spawn: &mut F,
+    ) -> Result<bool, StartupCoordinatorError>
+    where
+        F: FnMut(&ServiceConfig, &mut process::ServiceRegistry) -> io::Result<u32>,
+    {
+        if !registry.is_pending(service_name) {
+            return Ok(false);
+        }
+
+        let lookup: HashMap<String, usize> = self
+            .configurations
+            .iter()
+            .enumerate()
+            .map(|(index, service)| (service.name.clone(), index))
+            .collect();
+
+        let Some(&config_index) = lookup.get(service_name) else {
+            return Ok(false);
+        };
+
+        let states_before = registry.states().clone();
+        let mut visiting = Vec::new();
+        match self.start_config_with(config_index, None, &lookup, registry, spawn, &mut visiting) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("Buginit OnFailure startup error: {error}");
+            }
+        }
+
+        Ok(registry.states() != &states_before)
+    }
 }
 
 #[cfg(test)]

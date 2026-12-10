@@ -58,6 +58,8 @@ pub(crate) struct ServiceRegistry {
     reached_ready: HashSet<String>,
     restart_counts: HashMap<String, usize>,
     scheduled_restarts: HashMap<String, ScheduledRestart>,
+    failed_transitions: HashSet<String>,
+    on_failure_triggered: HashSet<String>,
 }
 
 impl ServiceRegistry {
@@ -92,8 +94,13 @@ impl ServiceRegistry {
     }
 
     pub(crate) fn mark_failed(&mut self, service_name: &str) {
+        let transitioned = self.state(service_name) != Some(ServiceState::Failed);
         self.states
             .insert(service_name.to_string(), ServiceState::Failed);
+        if transitioned {
+            self.failed_transitions.insert(service_name.to_string());
+            self.on_failure_triggered.remove(service_name);
+        }
     }
 
     pub(crate) fn mark_restarting(&mut self, service_name: &str) {
@@ -195,6 +202,16 @@ impl ServiceRegistry {
 
         Some((service_name, process_exit))
     }
+
+    pub(crate) fn take_failed_transitions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.failed_transitions)
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn try_trigger_on_failure(&mut self, service_name: &str) -> bool {
+        self.on_failure_triggered.insert(service_name.to_string())
+    }
 }
 
 pub(crate) fn initialize_pending_services(services: &[ServiceConfig]) -> ServiceRegistry {
@@ -231,9 +248,7 @@ where
                 Ok(pid as u32)
             }
             Err(_) => {
-                registry
-                    .states
-                    .insert(service.name.clone(), ServiceState::Failed);
+                registry.mark_failed(&service.name);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("failed to track PID for {}: PID out of range", service.name),
@@ -241,9 +256,7 @@ where
             }
         },
         Err(error) => {
-            registry
-                .states
-                .insert(service.name.clone(), ServiceState::Failed);
+            registry.mark_failed(&service.name);
             Err(error)
         }
     }
