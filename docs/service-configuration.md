@@ -232,7 +232,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   Examples: `5`, `5s`, `250ms`, `1.5min`, `2h`.
 
 - **Default:** The service is restarted immediately. `RestartSec=0` has the same effect.
-- **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected. It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
+- **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected, as are values too large for a restart time to be calculated (about 292 billion years). It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
 - **Implementation status:** **Implemented.** The delay starts when Buginit handles the process exit and is the same for every restart. It does not apply to the initial start. The service is `Restarting` during the delay. The delay does not block Buginit: other services keep starting, exiting and restarting, including services ordered `After` the delayed one.
 
   This service is restarted two seconds after each exit:

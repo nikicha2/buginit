@@ -81,8 +81,21 @@ fn process_event_with_spawn_at<F>(
                             if let Some(delay) = configuration.supervision.restart_delay
                                 && !delay.is_zero()
                             {
+                                // The parser rejects such delays, but time has passed since then.
+                                let Some(due) = now.checked_add(delay) else {
+                                    registry.mark_failed(&service_name);
+                                    eprintln!(
+                                        "Buginit cannot schedule a restart of service '{service_name}': its RestartSec is outside the representable range"
+                                    );
+                                    process_failed_transitions_with_spawn(
+                                        coordinator,
+                                        registry,
+                                        spawn,
+                                    );
+                                    return;
+                                };
                                 let scheduled = ScheduledRestart {
-                                    due: now.checked_add(delay).unwrap_or(now),
+                                    due,
                                     counts_as_unsuccessful_attempt,
                                 };
                                 if !registry.schedule_restart(&service_name, scheduled) {
@@ -905,6 +918,34 @@ mod tests {
             assert_eq!(registry.restart_count("base"), restart_count);
             assert_eq!(registry.state("base"), Some(state));
         }
+    }
+
+    #[test]
+    fn unrepresentable_restart_deadline_fails_the_service_instead_of_restarting_it() {
+        let mut base =
+            service_with_on_failure("base", &["recovery"], Some(RestartPolicy::Always), None);
+        base.supervision.restart_delay = Some(Duration::MAX);
+        let (coordinator, mut registry) = prepare(&[base, service("recovery")]);
+        registry.associate_pid(940, "base".to_string());
+        registry.mark_starting("base");
+
+        let mut spawned = Vec::new();
+        process_event_with_spawn(
+            Event::ChildExited {
+                pid: 940,
+                status: 0,
+            },
+            &coordinator,
+            &mut registry,
+            &mut |service, registry| {
+                spawned.push(service.name.clone());
+                crate::process::start_service_with(service, registry, |_service| Ok(941))
+            },
+        );
+
+        assert_eq!(spawned, ["recovery"]);
+        assert_eq!(registry.state("base"), Some(ServiceState::Failed));
+        assert!(!registry.has_scheduled_restart("base"));
     }
 
     #[test]

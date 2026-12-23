@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{
     ConfigError, ExecutionConfig, RestartPolicy, ServiceConfig, ServiceType, StartupConfig,
@@ -427,8 +427,11 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
         return Err("duration is outside the representable range".to_string());
     }
 
+    // A Duration can hold more than an Instant, which the restart deadline needs.
     Duration::try_from_secs_f64(converted)
-        .map_err(|_| "duration is outside the representable range".to_string())
+        .ok()
+        .filter(|duration| Instant::now().checked_add(*duration).is_some())
+        .ok_or_else(|| "duration is outside the representable range".to_string())
 }
 
 fn shell_split(value: &str) -> Result<Vec<String>, String> {
@@ -778,6 +781,44 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
 
         assert!(parse_duration("NaN").is_err());
         assert!(parse_duration("inf").is_err());
+    }
+
+    #[test]
+    fn rejects_restart_delay_without_a_representable_deadline() {
+        // These fit in a Duration, but not when added to the current time.
+        for value in [
+            "10000000000000000000",
+            "10000000000000000000s",
+            "3000000000000000h",
+        ] {
+            let contents =
+                format!("[Service]\nExecStart=/bin/true\nRestart=always\nRestartSec={value}\n");
+            let error = parse("bad.service", &contents).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "line 4: invalid value '{value}' for [Service] RestartSec: duration is outside the representable range"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_restart_delays_with_a_representable_deadline() {
+        for (value, expected) in [
+            ("0", Duration::ZERO),
+            ("5", Duration::from_secs(5)),
+            ("250ms", Duration::from_millis(250)),
+            ("1.5min", Duration::from_secs(90)),
+            ("2h", Duration::from_secs(7200)),
+            // Impractically long, but the deadline can be represented.
+            (
+                "9000000000000000000",
+                Duration::from_secs(9_000_000_000_000_000_000),
+            ),
+        ] {
+            assert_eq!(parse_duration(value), Ok(expected), "{value}");
+        }
     }
 
     #[test]
