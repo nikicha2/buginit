@@ -20,11 +20,14 @@ if [[ ! -d "$ROOTFS" ]]; then
 fi
 
 # Create required directories
-sudo mkdir -p "$ROOTFS"/{dev,proc,sys}
+sudo mkdir -p "$ROOTFS"/{dev,proc,sys,tmp}
 
 # Create device nodes if they don't exist
 [[ -c "$ROOTFS/dev/console" ]] || sudo mknod -m 600 "$ROOTFS/dev/console" c 5 1
 [[ -c "$ROOTFS/dev/null" ]] || sudo mknod -m 666 "$ROOTFS/dev/null" c 1 3
+
+# Ensure /tmp has the correct permissions
+sudo chmod 1777 "$ROOTFS/tmp"
 
 # Build compressed initramfs
 sudo bash -c 'cd "$1" && find . -print0 | cpio --null -o -H newc | gzip -9 > "$2"' _ "$ROOTFS" "$OUTPUT"

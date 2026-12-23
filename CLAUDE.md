@@ -64,4 +64,4 @@ Behavior that spans several modules:
 
 ## Documentation
 
-`docs/service-configuration.md` is the reference for unit file syntax and validation; update it when behavior changes. `WorkingDirectory`, `Environment` and `EnvironmentFile` are still parsed but not applied.
+`docs/service-configuration.md` is the reference for unit file syntax and validation; update it when behavior changes.

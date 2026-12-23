@@ -3,4 +3,5 @@ Requires=worker
 After=worker
 
 [Service]
-ExecStart=/bin/busybox echo application-service-started
+EnvironmentFile=/etc/buginit/application.env
+ExecStart=/bin/busybox sh -c 'echo "application-service-started with secret: $SECRET"'
