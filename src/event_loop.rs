@@ -1,5 +1,5 @@
 use std::{
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -8,6 +8,11 @@ use crate::{
     process::{ScheduledRestart, ServiceRegistry},
     startup::StartupCoordinator,
 };
+
+/// Most events handled before due restarts and startup get their turn. Immediate
+/// restarts can produce new exit events as fast as they are handled, so waiting
+/// for an empty queue could take forever.
+const MAX_EVENTS_PER_PASS: usize = 16;
 
 fn attempt_restart<F>(
     configuration: &crate::config::ServiceConfig,
@@ -227,85 +232,91 @@ fn process_failed_transitions_with_spawn<F>(
     }
 }
 
+/// Handles a bounded number of queued events, then due restarts, then one startup
+/// step. Returns whether startup made progress.
+fn run_pass<F>(
+    rx: Option<&Receiver<Event>>,
+    coordinator: &StartupCoordinator,
+    registry: &mut ServiceRegistry,
+    startup_active: &mut bool,
+    spawn: &mut F,
+) -> bool
+where
+    F: FnMut(&crate::config::ServiceConfig, &mut ServiceRegistry) -> std::io::Result<u32>,
+{
+    if let Some(rx) = rx {
+        for event in rx.try_iter().take(MAX_EVENTS_PER_PASS) {
+            process_event_with_spawn(event, coordinator, registry, spawn);
+        }
+    }
+
+    process_due_restarts(coordinator, registry, spawn, Instant::now());
+
+    let made_progress = advance_startup(startup_active, registry, |registry| {
+        coordinator.start_next_eligible_with_spawn(registry, spawn)
+    });
+    process_failed_transitions_with_spawn(coordinator, registry, spawn);
+
+    made_progress
+}
+
+/// Waits for the next event, but no longer than until `next_restart`.
+///
+/// Once the channel is disconnected, no event can ever arrive again. `rx` is then
+/// set to `None`, and later calls only sleep until the next restart.
+fn wait_for_event(
+    rx: &mut Option<Receiver<Event>>,
+    next_restart: Option<Instant>,
+    sleep: impl FnOnce(Duration),
+) -> Option<Event> {
+    let timeout = next_restart.map(|due| due.saturating_duration_since(Instant::now()));
+
+    let Some(receiver) = rx else {
+        sleep(timeout.unwrap_or(Duration::from_secs(60)));
+        return None;
+    };
+
+    let result = match timeout {
+        Some(timeout) => receiver.recv_timeout(timeout),
+        None => receiver.recv().map_err(RecvTimeoutError::from),
+    };
+
+    match result {
+        Ok(event) => Some(event),
+        Err(RecvTimeoutError::Timeout) => None,
+        Err(RecvTimeoutError::Disconnected) => {
+            eprintln!(
+                "Event channel disconnected; child exits are no longer handled. PID 1 remains alive"
+            );
+            *rx = None;
+            None
+        }
+    }
+}
+
 pub(crate) fn run(
     rx: Receiver<Event>,
     coordinator: &StartupCoordinator,
     registry: &mut ServiceRegistry,
 ) {
+    let mut rx = Some(rx);
     let mut startup_active = true;
-    let mut channel_disconnected = false;
-    let mut channel_disconnect_logged = false;
 
     loop {
-        loop {
-            if channel_disconnected {
-                break;
-            }
-
-            match rx.try_recv() {
-                Ok(event) => process_event(event, coordinator, registry),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    channel_disconnected = true;
-                    break;
-                }
-            }
-        }
-
-        let now = Instant::now();
-        process_due_restarts(
+        let made_progress = run_pass(
+            rx.as_ref(),
             coordinator,
             registry,
+            &mut startup_active,
             &mut |service, registry| crate::process::start_service(service, registry),
-            now,
         );
-
-        process_failed_transitions_with_spawn(coordinator, registry, &mut |service, registry| {
-            crate::process::start_service(service, registry)
-        });
-
-        let made_progress = advance_startup(&mut startup_active, registry, |registry| {
-            coordinator.start_next_eligible(registry)
-        });
-        process_failed_transitions_with_spawn(coordinator, registry, &mut |service, registry| {
-            crate::process::start_service(service, registry)
-        });
         if made_progress {
             continue;
         }
 
-        if channel_disconnected {
-            if !channel_disconnect_logged {
-                eprintln!("Event channel disconnected; PID 1 remains alive");
-                channel_disconnect_logged = true;
-            }
-
-            let timeout = registry
-                .next_scheduled_restart()
-                .map(|due| due.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(60));
-            if let Ok(event) = rx.recv_timeout(timeout) {
-                process_event(event, coordinator, registry);
-            }
-            continue;
-        }
-
-        if let Some(due) = registry.next_scheduled_restart() {
-            let timeout = due.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(timeout) {
-                Ok(event) => process_event(event, coordinator, registry),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    channel_disconnected = true;
-                }
-            }
-        } else {
-            match rx.recv() {
-                Ok(event) => process_event(event, coordinator, registry),
-                Err(_) => {
-                    channel_disconnected = true;
-                }
-            }
+        let next_restart = registry.next_scheduled_restart();
+        if let Some(event) = wait_for_event(&mut rx, next_restart, std::thread::sleep) {
+            process_event(event, coordinator, registry);
         }
     }
 }
@@ -1311,5 +1322,149 @@ mod tests {
         assert_eq!(start_all(&coordinator, &mut registry, &[]), ["recovery"]);
         assert_eq!(registry.state("application"), Some(ServiceState::Failed));
         assert_eq!(registry.state("base"), Some(ServiceState::Failed));
+    }
+
+    #[test]
+    fn continuous_exit_events_do_not_starve_startup_or_due_restarts() {
+        let looping = service_with_restart("looping", Some(RestartPolicy::Always));
+        let delayed = service_with_restart("delayed", Some(RestartPolicy::Always));
+        let (coordinator, mut registry) =
+            prepare(&[looping, delayed, service("one"), service("two")]);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        // "looping" is running and has just exited, "delayed" is due for a restart.
+        registry.associate_pid(3000, "looping".to_string());
+        registry.mark_starting("looping");
+        tx.send(Event::ChildExited {
+            pid: 3000,
+            status: 0,
+        })
+        .unwrap();
+        registry.schedule_restart(
+            "delayed",
+            ScheduledRestart {
+                due: Instant::now(),
+                counts_as_unsuccessful_attempt: false,
+            },
+        );
+
+        let mut startup_active = true;
+        let mut pid = 3000;
+        let mut spawned = Vec::new();
+        for _pass in 0..2 {
+            let made_progress = run_pass(
+                Some(&rx),
+                &coordinator,
+                &mut registry,
+                &mut startup_active,
+                &mut |service, registry| {
+                    pid += 1;
+                    assert!(pid < 4000, "exit events are starving other work");
+                    if service.name == "looping" {
+                        // The new process exits before the event loop continues.
+                        tx.send(Event::ChildExited { pid, status: 0 }).unwrap();
+                    } else {
+                        spawned.push(service.name.clone());
+                    }
+                    crate::process::start_service_with(service, registry, |_service| Ok(pid as u32))
+                },
+            );
+            assert!(made_progress);
+        }
+
+        assert_eq!(spawned, ["delayed", "one", "two"]);
+        assert!(
+            rx.try_recv().is_ok(),
+            "the event stream must not have ended"
+        );
+    }
+
+    #[test]
+    fn queued_exit_events_beyond_one_pass_are_all_handled() {
+        let count = MAX_EVENTS_PER_PASS * 2 + 1;
+        let services = (0..count)
+            .map(|index| service(&format!("service-{index}")))
+            .collect::<Vec<_>>();
+        let (coordinator, mut registry) = prepare(&services);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (index, service) in services.iter().enumerate() {
+            let pid = 5000 + index as libc::pid_t;
+            registry.associate_pid(pid, service.name.clone());
+            registry.mark_starting(&service.name);
+            tx.send(Event::ChildExited { pid, status: 0 }).unwrap();
+        }
+
+        let exited_after_each_pass = [(); 3].map(|()| {
+            run_pass(
+                Some(&rx),
+                &coordinator,
+                &mut registry,
+                &mut true,
+                &mut |_service, _registry| panic!("nothing may be spawned"),
+            );
+            registry
+                .states()
+                .values()
+                .filter(|state| matches!(state, ServiceState::Exited(_)))
+                .count()
+        });
+
+        assert_eq!(
+            exited_after_each_pass,
+            [MAX_EVENTS_PER_PASS, MAX_EVENTS_PER_PASS * 2, count]
+        );
+    }
+
+    #[test]
+    fn disconnected_channel_is_dropped_and_later_waits_sleep() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Event::ReaperError("waitpid failed".to_string()))
+            .unwrap();
+        drop(tx);
+        let mut rx = Some(rx);
+        let no_sleep = |_duration| panic!("must wait on the channel");
+
+        // The reaper's last message still arrives, then the channel is given up.
+        assert!(matches!(
+            wait_for_event(&mut rx, None, no_sleep),
+            Some(Event::ReaperError(_))
+        ));
+        assert!(wait_for_event(&mut rx, None, no_sleep).is_none());
+        assert!(rx.is_none());
+
+        let mut slept = Vec::new();
+        assert!(wait_for_event(&mut rx, None, |duration| slept.push(duration)).is_none());
+        let next_restart = Instant::now() + Duration::from_secs(5);
+        assert!(
+            wait_for_event(&mut rx, Some(next_restart), |duration| slept.push(duration)).is_none()
+        );
+        assert_eq!(slept[0], Duration::from_secs(60));
+        assert!(slept[1] > Duration::from_secs(4) && slept[1] <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn startup_and_scheduled_restarts_continue_without_a_channel() {
+        let delayed = service_with_restart("delayed", Some(RestartPolicy::Always));
+        let (coordinator, mut registry) = prepare(&[delayed, service("other")]);
+        registry.schedule_restart(
+            "delayed",
+            ScheduledRestart {
+                due: Instant::now(),
+                counts_as_unsuccessful_attempt: false,
+            },
+        );
+
+        assert!(run_pass(
+            None,
+            &coordinator,
+            &mut registry,
+            &mut true,
+            &mut |service, registry| {
+                crate::process::start_service_with(service, registry, |_service| Ok(6000))
+            },
+        ));
+
+        assert_eq!(registry.state("delayed"), Some(ServiceState::Ready));
+        assert_eq!(registry.state("other"), Some(ServiceState::Ready));
     }
 }
