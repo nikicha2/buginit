@@ -611,30 +611,30 @@ impl StartupCoordinator {
                     visiting.pop();
                     return Ok(TraversalOutcome::Deferred);
                 }
+            }
 
-                let required = &self.configurations[required_index];
-                if !registry.has_reached_ready(&required.name) {
-                    match registry.state(&required.name) {
-                        Some(process::ServiceState::Pending)
-                        | Some(process::ServiceState::Starting)
-                        | Some(process::ServiceState::Restarting) => {
-                            visiting.pop();
-                            return Ok(TraversalOutcome::Deferred);
-                        }
-                        Some(process::ServiceState::Failed)
-                        | Some(process::ServiceState::Exited(_))
-                        | None => {
-                            println!(
-                                "Cannot start {}: required service {} did not reach Ready",
-                                service.name, required.name
-                            );
-                            registry.mark_failed(&service.name);
-                        }
-                        Some(process::ServiceState::Ready) => {}
+            // Rejected services are not in `lookup`, but the registry has them as Failed.
+            if !registry.has_reached_ready(required_name) {
+                match registry.state(required_name) {
+                    Some(process::ServiceState::Pending)
+                    | Some(process::ServiceState::Starting)
+                    | Some(process::ServiceState::Restarting) => {
+                        visiting.pop();
+                        return Ok(TraversalOutcome::Deferred);
                     }
-                    visiting.pop();
-                    return Ok(TraversalOutcome::Normal);
+                    Some(process::ServiceState::Failed)
+                    | Some(process::ServiceState::Exited(_))
+                    | None => {
+                        println!(
+                            "Cannot start {}: required service {} did not reach Ready",
+                            service.name, required_name
+                        );
+                        registry.mark_failed(&service.name);
+                    }
+                    Some(process::ServiceState::Ready) => {}
                 }
+                visiting.pop();
+                return Ok(TraversalOutcome::Normal);
             }
         }
 
@@ -1105,5 +1105,159 @@ mod tests {
         assert!(attempts.contains(&"healthy".to_string()));
         assert_eq!(registry.states()["broken"], process::ServiceState::Failed);
         assert_eq!(registry.states()["healthy"], process::ServiceState::Ready);
+    }
+
+    /// Runs startup until it makes no more progress. Services in `broken` fail
+    /// to spawn. Returns the names of all spawn attempts.
+    fn start_all(
+        coordinator: &StartupCoordinator,
+        registry: &mut process::ServiceRegistry,
+        broken: &[&str],
+    ) -> Vec<String> {
+        let mut attempts = Vec::new();
+        while coordinator
+            .start_next_eligible_with_spawn(registry, &mut |service, registry| {
+                attempts.push(service.name.clone());
+                let pid = 400 + attempts.len() as u32;
+                process::start_service_with(service, registry, |service| {
+                    if broken.contains(&service.name.as_str()) {
+                        Err(io::Error::other("broken"))
+                    } else {
+                        Ok(pid)
+                    }
+                })
+            })
+            .unwrap()
+        {}
+        attempts
+    }
+
+    #[test]
+    fn rejected_required_service_blocks_its_dependents() {
+        // Every variant makes "b" fail startup validation.
+        for rejected in [
+            relationship_service("b", &["missing"], &[], &[], &[]),
+            relationship_service("b", &[], &[], &["missing"], &[]),
+            relationship_service("b", &[], &[], &[], &["missing"]),
+        ] {
+            let coordinator = StartupCoordinator::prepare(&[
+                relationship_service("a", &["b"], &[], &[], &[]),
+                rejected,
+                relationship_service("indirect", &["a"], &[], &[], &[]),
+                relationship_service("unrelated", &[], &[], &[], &[]),
+            ])
+            .unwrap();
+            let mut registry = coordinator.initialize_registry(&[]);
+
+            assert_eq!(start_all(&coordinator, &mut registry, &[]), ["unrelated"]);
+            for name in ["a", "b", "indirect"] {
+                assert_eq!(registry.state(name), Some(process::ServiceState::Failed));
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_required_service_blocks_dependent_with_other_valid_requirements() {
+        for requires in [["b", "valid"], ["valid", "b"]] {
+            let coordinator = StartupCoordinator::prepare(&[
+                relationship_service("a", &requires, &[], &[], &[]),
+                relationship_service("b", &["missing"], &[], &[], &[]),
+                relationship_service("valid", &[], &[], &[], &[]),
+            ])
+            .unwrap();
+            let mut registry = coordinator.initialize_registry(&[]);
+
+            assert_eq!(start_all(&coordinator, &mut registry, &[]), ["valid"]);
+            assert_eq!(registry.state("a"), Some(process::ServiceState::Failed));
+        }
+    }
+
+    #[test]
+    fn ordering_cycle_member_blocks_services_requiring_it() {
+        let coordinator = StartupCoordinator::prepare(&[
+            relationship_service("a", &["b"], &[], &[], &[]),
+            relationship_service("b", &[], &[], &["c"], &[]),
+            relationship_service("c", &[], &[], &["b"], &[]),
+        ])
+        .unwrap();
+        let mut registry = coordinator.initialize_registry(&[]);
+
+        assert!(start_all(&coordinator, &mut registry, &[]).is_empty());
+        assert_eq!(registry.state("a"), Some(process::ServiceState::Failed));
+    }
+
+    #[test]
+    fn rejected_service_does_not_block_wants_or_ordering() {
+        let coordinator = StartupCoordinator::prepare(&[
+            relationship_service("wanting", &[], &["b"], &[], &[]),
+            relationship_service("ordered", &[], &[], &["b"], &[]),
+            relationship_service("b", &["missing"], &[], &[], &[]),
+        ])
+        .unwrap();
+        let mut registry = coordinator.initialize_registry(&[]);
+
+        assert_eq!(
+            start_all(&coordinator, &mut registry, &[]),
+            ["ordered", "wanting"]
+        );
+    }
+
+    #[test]
+    fn required_service_failing_after_ready_still_allows_dependent() {
+        let coordinator = StartupCoordinator::prepare(&[
+            relationship_service("a", &["b"], &[], &[], &[]),
+            relationship_service("b", &[], &[], &[], &[]),
+        ])
+        .unwrap();
+
+        // "b" reached Ready and became Failed later, e.g. at its RestartLimit.
+        let mut registry = coordinator.initialize_registry(&[]);
+        process::start_service_with(
+            &coordinator.configurations()[1],
+            &mut registry,
+            |_service| Ok(500),
+        )
+        .unwrap();
+        registry.mark_failed("b");
+        assert_eq!(start_all(&coordinator, &mut registry, &[]), ["a"]);
+
+        // "b" never reached Ready.
+        let mut registry = coordinator.initialize_registry(&[]);
+        assert_eq!(start_all(&coordinator, &mut registry, &["b"]), ["b"]);
+        assert_eq!(registry.state("a"), Some(process::ServiceState::Failed));
+    }
+
+    #[test]
+    fn unloadable_required_service_blocks_direct_and_indirect_dependents() {
+        // "b" has no ExecStart, so it is missing from the loaded services.
+        let directory = temp_directory(Some(("b.service".to_string(), b"[Service]\n".to_vec())));
+        for (name, unit) in [("a", "Requires=b"), ("c", "Requires=a"), ("d", "")] {
+            fs::write(
+                directory.join(format!("{name}.service")),
+                format!("[Unit]\n{unit}\n[Service]\nExecStart=/bin/true\n"),
+            )
+            .unwrap();
+        }
+
+        // Same steps as in main().
+        let report = load_service_configs(&directory).unwrap();
+        let failed_names = report
+            .errors
+            .iter()
+            .filter_map(|error| error.service_name.clone())
+            .collect::<Vec<_>>();
+        let coordinator = StartupCoordinator::prepare(&report.services).unwrap();
+        let mut registry = coordinator.initialize_registry(&failed_names);
+
+        assert_eq!(start_all(&coordinator, &mut registry, &[]), ["d"]);
+        assert_eq!(registry.states().len(), 4);
+        for name in ["a", "b", "c"] {
+            assert_eq!(registry.state(name), Some(process::ServiceState::Failed));
+        }
+        let mut transitions = registry.take_failed_transitions();
+        transitions.sort();
+        assert_eq!(transitions, ["a", "b", "c"]);
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

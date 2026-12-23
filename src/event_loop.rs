@@ -1299,4 +1299,17 @@ mod tests {
             assert_eq!(started, expected);
         }
     }
+
+    #[test]
+    fn dependent_of_a_rejected_service_triggers_its_on_failure_once() {
+        let mut application = service_with_on_failure("application", &["recovery"], None, None);
+        application.startup.requires = vec!["base".to_string()];
+        let mut base = service("base");
+        base.startup.requires = vec!["missing".to_string()];
+        let (coordinator, mut registry) = prepare(&[application, base, service("recovery")]);
+
+        assert_eq!(start_all(&coordinator, &mut registry, &[]), ["recovery"]);
+        assert_eq!(registry.state("application"), Some(ServiceState::Failed));
+        assert_eq!(registry.state("base"), Some(ServiceState::Failed));
+    }
 }
