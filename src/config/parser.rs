@@ -215,19 +215,20 @@ pub(crate) fn parse_service_config(
                     return parse_error(path, line_number, "duplicate attribute [Service] Restart");
                 }
                 restart_set = true;
-                restart = Some(match value.to_ascii_lowercase().as_str() {
-                    "always" => RestartPolicy::Always,
-                    "on-failure" => RestartPolicy::OnFailure,
+                restart = match value.to_ascii_lowercase().as_str() {
+                    "no" => None,
+                    "always" => Some(RestartPolicy::Always),
+                    "on-failure" => Some(RestartPolicy::OnFailure),
                     invalid => {
                         return parse_error(
                             path,
                             line_number,
                             format!(
-                                "invalid value '{invalid}' for [Service] Restart (expected always or on-failure)"
+                                "invalid value '{invalid}' for [Service] Restart (expected no, always or on-failure)"
                             ),
                         );
                     }
-                });
+                };
             }
             ("Service", "RestartSec") => {
                 if restart_delay_set {
@@ -658,6 +659,26 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
             Some(Duration::from_millis(250))
         );
         assert_eq!(config.supervision.restart_limit, Some(0));
+    }
+
+    #[test]
+    fn restart_no_is_the_same_as_omitting_restart() {
+        for value in ["no", "No"] {
+            let config = parse_service_config(
+                Path::new("worker.service"),
+                &format!("[Service]\nExecStart=/bin/true\nRestart={value}\n"),
+            )
+            .unwrap();
+            assert_eq!(config.supervision.restart, None);
+        }
+
+        for contents in [
+            "[Service]\nExecStart=/bin/true\nRestart=no\nRestart=always\n",
+            "[Service]\nExecStart=/bin/true\nRestart=no\nRestartSec=1s\n",
+            "[Service]\nExecStart=/bin/true\nRestart=no\nRestartLimit=1\n",
+        ] {
+            assert!(parse_service_config(Path::new("worker.service"), contents).is_err());
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-.PHONY: build install initramfs run clean
+.PHONY: build install initramfs run test-qemu clean
 
 SERVICE_FILES := $(wildcard qemu/rootfs/etc/buginit/*.service)
 
@@ -20,6 +20,10 @@ run: initramfs
 		-initrd qemu/initramfs.cpio.gz \
 		-append "console=ttyS0 rdinit=/init" \
 		-serial stdio 
+
+# Run the supervision scenarios, or only some: make test-qemu SCENARIO="05 09"
+test-qemu: install
+	python3 qemu/tests/run.py $(SCENARIO)
 
 clean:
 	cargo clean

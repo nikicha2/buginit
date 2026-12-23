@@ -37,7 +37,7 @@ Behavior that spans several modules:
 
 - `Requires` and `Wants` are not graph edges. The coordinator resolves them by recursive traversal (`start_config_with`), which returns `Deferred` to retry later and tells optional (`Wants`) cycles apart from mandatory ones.
 - A `simple` service is `Ready` as soon as it spawns. `Requires` checks `has_reached_ready`, so a dependency that has since exited still counts. `notify` services are marked `Failed` as unsupported.
-- `mark_failed` queues the transition that triggers `OnFailure`. A target starts only if it is still `Pending`.
+- `mark_failed` queues the transition that triggers `OnFailure`. A target starts only if it is still `Pending`. Normal startup skips services that are only `OnFailure` targets until a service naming them is `Failed` (`active_services`); `Requires`/`Wants` from an active service still start them, `After`/`Before` do not.
 - Restarts spawn directly from the event loop without going through the coordinator. Only unsuccessful exits count against `RestartLimit`, and a successful exit resets the count. A failed respawn marks the service `Failed` and is not retried.
 - Several `StartupCoordinator` methods (`start_services*`, the `prepare_*` variants) are not on the production path, which is `prepare` → `initialize_registry` → `start_next_eligible`.
 
@@ -64,4 +64,4 @@ Behavior that spans several modules:
 
 ## Documentation
 
-`docs/service-configuration.md` is the reference for unit file syntax and validation; update it when behavior changes. Parts of its implementation status are out of date: `Restart`, `RestartSec`, `RestartLimit` and `OnFailure` are implemented at runtime. It also says a missing config directory yields an empty list, while the loader returns an error. `WorkingDirectory`, `Environment` and `EnvironmentFile` are still parsed but not applied.
+`docs/service-configuration.md` is the reference for unit file syntax and validation; update it when behavior changes. One part is out of date: it says a missing config directory yields an empty list, while the loader returns an error. `WorkingDirectory`, `Environment` and `EnvironmentFile` are still parsed but not applied.

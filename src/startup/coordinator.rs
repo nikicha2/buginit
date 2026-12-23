@@ -21,6 +21,10 @@ pub(crate) enum StartupCoordinatorError {
     DependencyCycle {
         cycle: Vec<String>,
     },
+    OnFailureSpawn {
+        executable: String,
+        error: io::Error,
+    },
 }
 
 impl fmt::Display for StartupCoordinatorError {
@@ -48,6 +52,12 @@ impl fmt::Display for StartupCoordinatorError {
                     cycle.join(" -> ")
                 )
             }
+            Self::OnFailureSpawn { executable, error } => {
+                write!(
+                    formatter,
+                    "executable '{executable}' could not be spawned: {error}"
+                )
+            }
         }
     }
 }
@@ -57,6 +67,7 @@ impl Error for StartupCoordinatorError {
         match self {
             Self::ConfigurationLoading(error) => Some(error),
             Self::GraphConstruction(error) | Self::StartupOrderCalculation(error) => Some(error),
+            Self::OnFailureSpawn { error, .. } => Some(error),
             Self::UnsupportedServiceType { .. } | Self::DependencyCycle { .. } => None,
         }
     }
@@ -295,6 +306,45 @@ impl StartupCoordinator {
         registry
     }
 
+    /// Names of the services that may currently be started.
+    ///
+    /// An `OnFailure` target waits until a service naming it has `Failed`. All
+    /// other services are active from boot. Active services also activate what
+    /// they pull in through `Requires` and `Wants`, but not through `After` or
+    /// `Before`, which only order services.
+    fn active_services(&self, registry: &process::ServiceRegistry) -> HashSet<&str> {
+        let waits_for_failure = |name: &String| {
+            let mut triggers = self
+                .all_configurations
+                .iter()
+                .filter(|service| service.supervision.on_failure.contains(name))
+                .peekable();
+            triggers.peek().is_some()
+                && triggers.all(|trigger| {
+                    registry.state(&trigger.name) != Some(process::ServiceState::Failed)
+                })
+        };
+
+        let mut to_visit = self
+            .startup_order
+            .iter()
+            .map(|&index| &self.configurations[index])
+            .filter(|service| !waits_for_failure(&service.name))
+            .collect::<Vec<_>>();
+        let mut active = HashSet::new();
+
+        while let Some(service) = to_visit.pop() {
+            if active.insert(service.name.as_str()) {
+                to_visit.extend(self.configurations.iter().filter(|other| {
+                    service.startup.requires.contains(&other.name)
+                        || service.startup.wants.contains(&other.name)
+                }));
+            }
+        }
+
+        active
+    }
+
     pub(crate) fn start_next_eligible(
         &self,
         registry: &mut process::ServiceRegistry,
@@ -304,8 +354,7 @@ impl StartupCoordinator {
         })
     }
 
-    #[allow(dead_code)]
-    fn start_next_eligible_with_spawn<F>(
+    pub(crate) fn start_next_eligible_with_spawn<F>(
         &self,
         registry: &mut process::ServiceRegistry,
         spawn: &mut F,
@@ -319,10 +368,11 @@ impl StartupCoordinator {
             .enumerate()
             .map(|(index, service)| (service.name.clone(), index))
             .collect();
+        let active = self.active_services(registry);
 
         for &config_index in &self.startup_order {
             let service_name = &self.configurations[config_index].name;
-            if !registry.is_pending(service_name) {
+            if !registry.is_pending(service_name) || !active.contains(service_name.as_str()) {
                 continue;
             }
 
@@ -494,6 +544,7 @@ impl StartupCoordinator {
         }
 
         visiting.push((config_index, incoming_relationship));
+        let active = self.active_services(registry);
 
         for &predecessor_index in &self.startup_order {
             if predecessor_index == config_index
@@ -508,6 +559,10 @@ impl StartupCoordinator {
                     visiting.pop();
                     return Ok(TraversalOutcome::Deferred);
                 }
+                continue;
+            }
+            // Ordering alone must not start an OnFailure target.
+            if !active.contains(predecessor.name.as_str()) {
                 continue;
             }
 
@@ -680,6 +735,8 @@ impl StartupCoordinator {
         })
     }
 
+    /// Returns whether the target was started. An error means that starting it
+    /// was attempted and failed.
     pub(crate) fn start_on_failure_target_with_spawn<F>(
         &self,
         service_name: &str,
@@ -704,16 +761,32 @@ impl StartupCoordinator {
             return Ok(false);
         };
 
-        let states_before = registry.states().clone();
-        let mut visiting = Vec::new();
-        match self.start_config_with(config_index, None, &lookup, registry, spawn, &mut visiting) {
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("Buginit OnFailure startup error: {error}");
-            }
-        }
+        let mut spawn_error = None;
+        self.start_config_with(
+            config_index,
+            None,
+            &lookup,
+            registry,
+            &mut |service: &ServiceConfig, registry: &mut process::ServiceRegistry| {
+                let result = spawn(service, registry);
+                // Dependencies of the target are spawned here as well.
+                if service.name == service_name
+                    && let Err(error) = &result
+                {
+                    spawn_error = Some(StartupCoordinatorError::OnFailureSpawn {
+                        executable: service.execution.program.clone(),
+                        error: io::Error::new(error.kind(), error.to_string()),
+                    });
+                }
+                result
+            },
+            &mut Vec::new(),
+        )?;
 
-        Ok(registry.states() != &states_before)
+        match spawn_error {
+            Some(error) => Err(error),
+            None => Ok(registry.is_ready(service_name)),
+        }
     }
 }
 

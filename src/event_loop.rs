@@ -216,10 +216,10 @@ fn process_failed_transitions_with_spawn<F>(
                         "OnFailure target '{target_name}' started as a consequence of '{failed_name}'"
                     ),
                     Ok(false) => eprintln!(
-                        "OnFailure target '{target_name}' for failed service '{failed_name}' was not started (missing, invalid, or already active/failed)"
+                        "OnFailure target '{target_name}' for failed service '{failed_name}' was not started (missing, invalid, already active/failed, or its dependencies are not ready)"
                     ),
                     Err(error) => eprintln!(
-                        "Buginit OnFailure startup error for '{target_name}' from '{failed_name}': {error}"
+                        "OnFailure target '{target_name}' for failed service '{failed_name}' failed to start: {error}"
                     ),
                 }
             }
@@ -1114,5 +1114,189 @@ mod tests {
         assert!(spawn_names.contains(&"alert".to_string()));
         assert_eq!(registry.state("recovery"), Some(ServiceState::Failed));
         assert_eq!(registry.state("alert"), Some(ServiceState::Ready));
+    }
+
+    /// Runs normal startup until it makes no more progress, like `run` does.
+    /// Services in `broken` fail to spawn. Returns the names of all attempts.
+    fn start_all(
+        coordinator: &StartupCoordinator,
+        registry: &mut ServiceRegistry,
+        broken: &[&str],
+    ) -> Vec<String> {
+        let mut attempts = Vec::new();
+        let mut spawn = |service: &crate::config::ServiceConfig, registry: &mut ServiceRegistry| {
+            attempts.push(service.name.clone());
+            let pid = 2000 + attempts.len() as u32;
+            crate::process::start_service_with(service, registry, |service| {
+                if broken.contains(&service.name.as_str()) {
+                    Err(std::io::Error::other("broken"))
+                } else {
+                    Ok(pid)
+                }
+            })
+        };
+
+        loop {
+            process_failed_transitions_with_spawn(coordinator, registry, &mut spawn);
+            if !coordinator
+                .start_next_eligible_with_spawn(registry, &mut spawn)
+                .unwrap()
+            {
+                return attempts;
+            }
+        }
+    }
+
+    fn prepare(
+        configurations: &[crate::config::ServiceConfig],
+    ) -> (StartupCoordinator, ServiceRegistry) {
+        let coordinator = StartupCoordinator::prepare(configurations).unwrap();
+        let registry = coordinator.initialize_registry(&[]);
+        (coordinator, registry)
+    }
+
+    #[test]
+    fn on_failure_only_target_waits_for_the_final_failure() {
+        let base = service_with_on_failure(
+            "base",
+            &["recovery"],
+            Some(RestartPolicy::OnFailure),
+            Some(0),
+        );
+        let mut recovery = service("recovery");
+        recovery.startup.after = vec!["base".to_string()];
+        let (coordinator, mut registry) = prepare(&[base, recovery]);
+
+        assert_eq!(start_all(&coordinator, &mut registry, &[]), ["base"]);
+        assert_eq!(registry.state("recovery"), Some(ServiceState::Pending));
+
+        process_event_with_spawn(
+            Event::ChildExited {
+                pid: 2001,
+                status: 1 << 8,
+            },
+            &coordinator,
+            &mut registry,
+            &mut |service, registry| {
+                assert_eq!(service.name, "recovery");
+                crate::process::start_service_with(service, registry, |_service| Ok(2100))
+            },
+        );
+        assert_eq!(registry.state("base"), Some(ServiceState::Failed));
+        assert_eq!(registry.state("recovery"), Some(ServiceState::Ready));
+        assert!(start_all(&coordinator, &mut registry, &[]).is_empty());
+    }
+
+    #[test]
+    fn on_failure_target_pulled_in_by_an_active_service_starts_normally() {
+        let base = service_with_on_failure("base", &["recovery"], None, None);
+        for wants in [false, true] {
+            let mut application = service("application");
+            let pulled_in = vec!["recovery".to_string()];
+            if wants {
+                application.startup.wants = pulled_in;
+            } else {
+                application.startup.requires = pulled_in;
+            }
+            let (coordinator, mut registry) =
+                prepare(&[application, base.clone(), service("recovery")]);
+
+            assert_eq!(
+                start_all(&coordinator, &mut registry, &[]),
+                ["recovery", "application", "base"]
+            );
+        }
+    }
+
+    #[test]
+    fn on_failure_target_required_only_by_a_waiting_target_also_waits() {
+        let base = service_with_on_failure("base", &["recovery", "helper"], None, None);
+        let mut recovery = service("recovery");
+        recovery.startup.requires = vec!["helper".to_string()];
+        let (coordinator, mut registry) = prepare(&[base, recovery, service("helper")]);
+
+        assert_eq!(start_all(&coordinator, &mut registry, &[]), ["base"]);
+
+        registry.mark_failed("base");
+        assert_eq!(
+            start_all(&coordinator, &mut registry, &[]),
+            ["helper", "recovery"]
+        );
+    }
+
+    #[test]
+    fn ordering_alone_does_not_activate_an_on_failure_target() {
+        let base = service_with_on_failure("base", &["cleanup", "recovery"], None, None);
+        let mut application = service("application");
+        application.startup.after = vec!["recovery".to_string()];
+        let mut cleanup = service("cleanup");
+        cleanup.startup.before = vec!["application".to_string()];
+        let (coordinator, mut registry) =
+            prepare(&[application, base, cleanup, service("recovery")]);
+
+        let mut started = start_all(&coordinator, &mut registry, &[]);
+        started.sort();
+        assert_eq!(started, ["application", "base"]);
+        assert_eq!(registry.state("cleanup"), Some(ServiceState::Pending));
+        assert_eq!(registry.state("recovery"), Some(ServiceState::Pending));
+    }
+
+    #[test]
+    fn triggered_on_failure_targets_keep_their_ordering() {
+        let base = service_with_on_failure("base", &["second", "first"], None, None);
+        let mut second = service("second");
+        second.startup.after = vec!["first".to_string()];
+        let (coordinator, mut registry) = prepare(&[base, second, service("first")]);
+
+        assert_eq!(
+            start_all(&coordinator, &mut registry, &["base"]),
+            ["base", "first", "second"]
+        );
+    }
+
+    #[test]
+    fn failed_on_failure_spawn_is_reported_and_other_targets_still_start() {
+        let base = service_with_on_failure("base", &["broken", "one", "two"], None, None);
+        let (coordinator, mut registry) =
+            prepare(&[base, service("broken"), service("one"), service("two")]);
+
+        assert_eq!(
+            start_all(&coordinator, &mut registry, &["base", "broken"]),
+            ["base", "broken", "one", "two"]
+        );
+        assert_eq!(registry.state("broken"), Some(ServiceState::Failed));
+        assert_eq!(registry.state("one"), Some(ServiceState::Ready));
+        assert_eq!(registry.state("two"), Some(ServiceState::Ready));
+    }
+
+    #[test]
+    fn on_failure_target_start_result_distinguishes_success_from_failure() {
+        let base = service_with_on_failure("base", &["broken", "recovery"], None, None);
+        let (coordinator, mut registry) = prepare(&[base, service("broken"), service("recovery")]);
+        registry.mark_failed("base");
+
+        // The event loop logs a start only for Ok(true).
+        let error = coordinator
+            .start_on_failure_target_with_spawn(
+                "broken",
+                &mut registry,
+                &mut |service, registry| {
+                    crate::process::start_service_with(service, registry, |_service| {
+                        Err(std::io::Error::other("no such executable"))
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no such executable"));
+
+        let mut spawn = |service: &crate::config::ServiceConfig, registry: &mut ServiceRegistry| {
+            crate::process::start_service_with(service, registry, |_service| Ok(2200))
+        };
+        for expected in [true, false] {
+            let started = coordinator
+                .start_on_failure_target_with_spawn("recovery", &mut registry, &mut spawn)
+                .unwrap();
+            assert_eq!(started, expected);
+        }
     }
 }

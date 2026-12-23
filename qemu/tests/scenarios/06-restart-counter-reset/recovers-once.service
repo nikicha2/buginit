@@ -1,0 +1,5 @@
+# Restart=always, because on-failure would not restart after the successful run.
+[Service]
+ExecStart=/bin/test-service recovers-once 1 1 1 0 1
+Restart=always
+RestartLimit=3

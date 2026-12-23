@@ -86,11 +86,17 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 ### `[Unit] OnFailure`
 
 - **Section:** `[Unit]`
-- **Purpose:** Records services that should be activated if this service fails.
+- **Purpose:** Names services that are started when this service reaches its final `Failed` state.
 - **Format:** One or more whitespace-separated service names.
 - **Default:** No failure actions.
 - **Validation:** The value cannot be empty. Names must be unique within `OnFailure`, and a service cannot list itself. The parser does not verify that a referenced service exists.
-- **Implementation status:** **Parsed and stored, runtime behavior not implemented.** Child exits and process failures are recorded, but Buginit does not start `OnFailure` services.
+- **Implementation status:** **Implemented.**
+
+  - A service named in `OnFailure` is not started during normal boot. It waits until a service naming it is `Failed`.
+  - It does start during normal boot if an active service pulls it in through `Requires` or `Wants`. `After` and `Before` only order services and do not activate it. A service that is itself still waiting for a failure does not pull anything in.
+  - A service is `Failed` when it cannot be spawned, when its `RestartLimit` is exhausted, or when startup rejects it. An unsuccessful exit that is followed by a restart is not a final failure. An unsuccessful exit without a restart policy leaves the service `Exited`, not `Failed`, so it does not trigger `OnFailure`.
+  - The target's own `Requires`, `Wants` and ordering are respected. A target that has already been started is not started again.
+  - Targets are attempted independently. If one fails to start, the error is reported and the others are still attempted.
 
 ### `[Service] Type`
 
@@ -156,16 +162,16 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 ### `[Service] Restart`
 
 - **Section:** `[Service]`
-- **Purpose:** Selects the stored restart policy.
-- **Format:** `always` or `on-failure`, case-insensitively.
-- **Default:** No restart policy. A service is not automatically restarted.
-- **Validation:** Any other value is rejected. It may be specified only once. `RestartSec` and `RestartLimit` cannot be present unless `Restart` is also present.
-- **Implementation status:** **Parsed and validated, runtime behavior not implemented.** Child exits are recorded, but the process starter and event loop do not restart services.
+- **Purpose:** Selects when the service is restarted after its process exits.
+- **Format:** `no`, `always` or `on-failure`, case-insensitively. `on-failure` restarts the service unless it exits with code 0.
+- **Default:** `no`. The service is not automatically restarted.
+- **Validation:** Any other value is rejected. It may be specified only once. `RestartSec` and `RestartLimit` are rejected unless `Restart` is `always` or `on-failure`.
+- **Implementation status:** **Implemented.**
 
 ### `[Service] RestartSec`
 
 - **Section:** `[Service]`
-- **Purpose:** Specifies the stored delay between restart attempts.
+- **Purpose:** Specifies the delay before each automatic restart.
 - **Format:** A finite, non-negative decimal number followed optionally by a unit. Supported units are:
 
   - No suffix or `s`, `sec`, `seconds`: seconds
@@ -175,18 +181,18 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
   Examples: `5`, `5s`, `250ms`, `1.5min`, `2h`.
 
-- **Default:** No delay is stored when omitted.
-- **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected. It may be specified only once and requires `Restart`.
-- **Implementation status:** **Parsed and validated, runtime behavior not implemented.** Buginit does not wait before restarting or use this value in supervision.
+- **Default:** The service is restarted immediately.
+- **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected. It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
+- **Implementation status:** **Implemented.** Other services keep starting and restarting during the delay.
 
 ### `[Service] RestartLimit`
 
 - **Section:** `[Service]`
-- **Purpose:** Stores the maximum number of restart attempts.
+- **Purpose:** Limits consecutive automatic restarts after unsuccessful exits.
 - **Format:** An unsigned 32-bit integer, for example `3` or `0`.
-- **Default:** No restart limit is stored when omitted. No runtime behavior is implemented regardless of this setting.
-- **Validation:** It must parse as a Rust `u32`. It may be specified only once and requires `Restart`. Zero is valid and represents zero permitted restart attempts. Runtime enforcement is not yet implemented; the source's validation tests currently confirm only that the field is accepted with a valid policy and that it is rejected in the absence of one. There is no implemented interpretation of `0` or other numeric values.
-- **Implementation status:** **Parsed and validated, runtime behavior not implemented.** Buginit does not track or enforce restart counts.
+- **Default:** No limit.
+- **Validation:** It must parse as a Rust `u32`. It may be specified only once and requires `Restart=always` or `Restart=on-failure`. Zero is valid and permits no restart after an unsuccessful exit.
+- **Implementation status:** **Implemented.** The initial start is not counted, and a successful exit resets the count. An unsuccessful exit after the limit has been used up makes the service `Failed`.
 
 ## Complete example
 
@@ -219,12 +225,12 @@ RestartLimit=3
 - `Requires=database cache` declares the service's mandatory dependencies. The runtime starts both named services first and marks this service `Failed` if either does not reach `Ready`.
 - `Wants=network` attempts to start `network` before this service. `network` is optional: if it is missing, fails to spawn, or uses unsupported `notify` startup, this service can still become `Ready`. If `network` has its own `Requires`, those dependencies must reach `Ready` before `network` starts.
 - `After=database cache` and `Before=logger` participate in the startup graph's topological ordering. They do not make `database`, `cache`, or `logger` mandatory dependencies of this service unless those names are also listed in `Requires`.
-- `OnFailure=notify clean-up` is stored and validated, but its runtime activation behavior is not implemented.
+- `OnFailure=notify clean-up` starts both services once this service is `Failed`.
 - `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it.
 - `ExecStart` invokes `/usr/bin/example` with `--verbose`, `--port`, and `8080` as arguments. The quoted `8080` remains a single argument.
 - `WorkingDirectory` and the environment settings are accepted and stored, but the process starter does not apply them yet.
 - `EnvironmentFile` stores `/etc/example/environment` and `/etc/example/local`; the files are not loaded yet.
-- `Restart=on-failure`, `RestartSec=5s`, and `RestartLimit=3` are parsed and validated, but Buginit does not currently restart processes or delay or count restarts.
+- `Restart=on-failure`, `RestartSec=5s`, and `RestartLimit=3` restart the service five seconds after an unsuccessful exit, at most three times in a row.
 
 ## Configuration loading
 
@@ -250,22 +256,20 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | `[Unit] Wants` | **Implemented** — existing wanted services are recursively attempted before the dependent, their own mandatory dependencies are enforced, and missing, failed, or unsupported wanted services do not block the dependent. Optional cycles are deferred and retried. |
 | `[Unit] After` | **Implemented** — parsed, validated, and converted into startup graph ordering edges. |
 | `[Unit] Before` | **Implemented** — parsed, validated, and converted into startup graph ordering edges. |
-| `[Unit] OnFailure` | **Parsed and stored, runtime behavior not implemented** — no failure activation effect. |
+| `[Unit] OnFailure` | **Implemented** — targets wait for the final failure unless `Requires` or `Wants` pulls them into normal startup. |
 | `[Service] Type` | **Partially implemented** — `simple` reaches `Ready`; `notify` is rejected as unsupported. |
 | `[Service] ExecStart` | **Implemented** — executable and arguments are parsed and passed to `Command`. |
 | `[Service] WorkingDirectory` | **Parsed and stored, runtime behavior not implemented** — not applied to the child process. |
 | `[Service] Environment` | **Parsed and validated, runtime behavior not implemented** — not added to the child environment. |
 | `[Service] EnvironmentFile` | **Parsed and stored, runtime behavior not implemented** — files are not read. |
-| `[Service] Restart` | **Parsed and validated, runtime behavior not implemented** — no automatic restart. |
-| `[Service] RestartSec` | **Parsed and validated, runtime behavior not implemented** — no restart delay. |
-| `[Service] RestartLimit` | **Parsed and validated, runtime behavior not implemented** — no restart count enforcement. |
+| `[Service] Restart` | **Implemented** — `no`, `always` and `on-failure`. |
+| `[Service] RestartSec` | **Implemented** — delays restarts without blocking other services. |
+| `[Service] RestartLimit` | **Implemented** — limits consecutive restarts after unsuccessful exits. |
 
 ### Intentional future functionality
 
 The current implementation intentionally leaves these behaviors for future work:
 
-- `OnFailure` activation;
 - `notify` readiness semantics;
-- applying `WorkingDirectory`, `Environment`, and `EnvironmentFile` to child processes;
-- interpreting `Restart`, `RestartSec`, and `RestartLimit` to perform supervised restarts; and
-- enforcing a meaningful restart count limit or restart time window.
+- applying `WorkingDirectory`, `Environment`, and `EnvironmentFile` to child processes; and
+- a restart time window.

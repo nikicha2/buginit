@@ -1,0 +1,4 @@
+[Service]
+ExecStart=/bin/test-service always-failing 1
+Restart=on-failure
+RestartLimit=3

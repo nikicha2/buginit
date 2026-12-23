@@ -1,0 +1,5 @@
+[Unit]
+After=primary
+
+[Service]
+ExecStart=/bin/test-service recovery-one 0

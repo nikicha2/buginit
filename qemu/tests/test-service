@@ -1,0 +1,30 @@
+#!/bin/sh
+# Fake service used by the QEMU scenarios. Installed as /bin/test-service.
+#
+# Usage: test-service NAME OUTCOME...
+#
+# Run N of the service uses the Nth OUTCOME; the last one repeats. An OUTCOME is
+# either an exit code or "hold", which keeps the process running.
+# Only shell builtins are used, except for BusyBox's sleep applet.
+
+name=$1
+shift
+
+counter=/run/test-service/$name
+run=0
+[ -f "$counter" ] && read -r run < "$counter"
+run=$((run + 1))
+echo "$run" > "$counter"
+
+skip=$((run - 1))
+while [ "$skip" -gt 0 ] && [ "$#" -gt 1 ]; do
+    shift
+    skip=$((skip - 1))
+done
+outcome=$1
+
+read -r uptime _ < /proc/uptime
+echo "TEST uptime=$uptime service=$name run=$run outcome=$outcome"
+
+[ "$outcome" = hold ] && exec /bin/busybox sleep 86400
+exit "$outcome"
