@@ -43,10 +43,31 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** One or more whitespace-separated service names, for example `Requires=database cache`.
 - **Default:** No required services.
 - **Validation:** The value cannot be empty. Duplicate service names within the list and references to the service itself are rejected. References to other services are not checked during configuration parsing. They are checked before startup, and a service that requires a service that was not loaded is marked `Failed`.
-- **Implementation status:** **Implemented.** The parser and validator handle this attribute, the startup coordinator recursively starts required services first, and the dependent is marked `Failed` if any required service fails or does not reach `Ready`. Shared required services are started once. A cycle made entirely of mandatory `Requires` relationships is detected and reported as a dependency cycle. A cycle that includes `Wants` is not treated as a mandatory dependency cycle; traversal defers that optional branch and retries it after the optional relationship has been broken by normal startup.
+- **Implementation status:** **Implemented.** The parser and validator handle this attribute, the startup coordinator recursively starts required services first, and the dependent is marked `Failed` if any required service fails or does not reach `Ready`. Shared required services are started once. A cycle made of `Requires` relationships, or of `Requires` combined with `After` or `Before`, is detected and reported as a mandatory dependency cycle, and its members are marked `Failed`. A cycle that includes `Wants` is not treated as a mandatory dependency cycle; traversal defers that optional branch and retries it after the optional relationship has been broken by normal startup.
 
   - A required service only has to reach `Ready` once. The dependent can still start if the required service has since exited, is waiting for a restart, or has become `Failed`. A restart or later failure of a required service does not affect dependents that are already running.
   - If a required service never reached `Ready`, the dependent is not started and is marked `Failed`. This includes a required service that failed to load, was rejected before startup, or could not be spawned. The same then applies to services that require the dependent.
+  - `Requires` starts the required service first, so ordering it after its dependent is a contradiction. In this example, `a` needs `b` to be `Ready` before it starts, but `b` has to wait for `a`. Neither service is started, and both are marked `Failed`:
+
+    ```ini
+    # a.service
+    [Unit]
+    Requires=b
+
+    [Service]
+    ExecStart=/usr/bin/a
+    ```
+
+    ```ini
+    # b.service
+    [Unit]
+    After=a
+
+    [Service]
+    ExecStart=/usr/bin/b
+    ```
+
+    `Before=b` in `a.service` has the same effect as `After=a` in `b.service`.
 
 ### `[Unit] Wants`
 
@@ -65,7 +86,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   - A wanted service's own `Requires` dependencies are mandatory for that wanted service: all such dependencies must reach `Ready` before the wanted service starts. Failure of those dependencies makes the wanted service `Failed`, but does not make the original requester `Failed`.
   - A wanted service also participates recursively in ordering constraints. `After` and `Before` predecessors discovered for the wanted service are started or considered before it. A predecessor that fails does not by itself block the successor, unless the successor has a mandatory `Requires` relationship on that predecessor.
   - A wanted service can be deferred when recursive traversal encounters an optional cycle or an ordering predecessor that cannot yet be traversed. Mutual `Wants` cycles are broken for startup: one service starts first and becomes `Ready`, after which traversal retries the deferred wanted service. The same retry behavior applies to a wanted branch deferred by a mixed `Wants`/`Requires` cycle. No optional cycle is reported as a mandatory dependency-cycle failure.
-  - A cycle containing only mandatory `Requires` relationships is still detected and both (or all) participating services are marked `Failed`. `After`/`Before` ordering cycles are separate ordering-cycle failures handled by the graph and are not converted into `Wants` failures.
+  - A cycle that contains `Requires` relationships but no `Wants` is still detected and both (or all) participating services are marked `Failed`. `After`/`Before` ordering cycles are separate ordering-cycle failures handled by the graph and are not converted into `Wants` failures.
   - Ordering constraints do not turn a wanted service into a mandatory dependency. A service listed in `After` or `Before` is an ordering predecessor/successor, not a required dependency, and does not gate readiness unless it is also named in `Requires`.
 
 ### `[Unit] After`

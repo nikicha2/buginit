@@ -64,4 +64,4 @@ Behavior that spans several modules:
 
 ## Documentation
 
-`docs/service-configuration.md` is the reference for unit file syntax and validation; update it when behavior changes. One part is out of date: it says a missing config directory yields an empty list, while the loader returns an error. `WorkingDirectory`, `Environment` and `EnvironmentFile` are still parsed but not applied.
+`docs/service-configuration.md` is the reference for unit file syntax and validation; update it when behavior changes. `WorkingDirectory`, `Environment` and `EnvironmentFile` are still parsed but not applied.
