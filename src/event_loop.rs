@@ -877,6 +877,37 @@ mod tests {
     }
 
     #[test]
+    fn successful_exit_event_resets_restart_count_and_restores_the_full_limit() {
+        let base = service_with_supervision("base", Some(RestartPolicy::Always), None, Some(2));
+        let (coordinator, mut registry) = prepare(&[base]);
+        let mut pid = 930;
+        registry.associate_pid(pid, "base".to_string());
+        registry.mark_starting("base");
+
+        // (wait status, restart count afterwards, state afterwards)
+        for (status, restart_count, state) in [
+            (1 << 8, 1, ServiceState::Ready),
+            (1 << 8, 2, ServiceState::Ready),
+            (0, 0, ServiceState::Ready),
+            (1 << 8, 1, ServiceState::Ready),
+            (1 << 8, 2, ServiceState::Ready),
+            (1 << 8, 2, ServiceState::Failed),
+        ] {
+            process_event_with_spawn(
+                Event::ChildExited { pid, status },
+                &coordinator,
+                &mut registry,
+                &mut |service, registry| {
+                    pid += 1;
+                    crate::process::start_service_with(service, registry, |_service| Ok(pid as u32))
+                },
+            );
+            assert_eq!(registry.restart_count("base"), restart_count);
+            assert_eq!(registry.state("base"), Some(state));
+        }
+    }
+
+    #[test]
     fn on_failure_event_loop_integration() {
         let base = service_with_on_failure("base", &["worker"], Some(RestartPolicy::Always), None);
         let worker = service("worker");
