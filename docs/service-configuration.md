@@ -19,7 +19,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 | `Wants` | Declares services that this service wants to have started, without making their success mandatory. |
 | `After` | Specifies services that should be started before this service. |
 | `Before` | Specifies services that should be started after this service. |
-| `OnFailure` | Declares services to activate when this service fails. |
+| `OnFailure` | Declares services to start when this service reaches its final `Failed` state. |
 
 ### `[Service]`
 
@@ -31,8 +31,8 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 | `Environment` | Defines environment variables passed to the service. |
 | `EnvironmentFile` | Specifies files from which environment variables should be loaded. |
 | `Restart` | Defines the conditions under which Buginit should restart a service. |
-| `RestartSec` | Defines the delay before restarting a service. |
-| `RestartLimit` | Defines the maximum number of restart attempts. |
+| `RestartSec` | Defines the delay before each automatic restart. |
+| `RestartLimit` | Defines the maximum number of consecutive automatic restarts after unsuccessful exits. |
 
 ## Attribute reference
 
@@ -42,8 +42,11 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Purpose:** Declares services that are required for this service to start. A service with a `Requires` dependency starts only if all its required services start successfully and become ready.
 - **Format:** One or more whitespace-separated service names, for example `Requires=database cache`.
 - **Default:** No required services.
-- **Validation:** Duplicate service names within the list and references to the service itself are rejected. References to other services are not checked during configuration parsing; they are resolved when building the startup graph.
+- **Validation:** The value cannot be empty. Duplicate service names within the list and references to the service itself are rejected. References to other services are not checked during configuration parsing. They are checked before startup, and a service that requires a service that was not loaded is marked `Failed`.
 - **Implementation status:** **Implemented.** The parser and validator handle this attribute, the startup coordinator recursively starts required services first, and the dependent is marked `Failed` if any required service fails or does not reach `Ready`. Shared required services are started once. A cycle made entirely of mandatory `Requires` relationships is detected and reported as a dependency cycle. A cycle that includes `Wants` is not treated as a mandatory dependency cycle; traversal defers that optional branch and retries it after the optional relationship has been broken by normal startup.
+
+  - A required service only has to reach `Ready` once. The dependent can still start if the required service has since exited, is waiting for a restart, or has become `Failed`. A restart or later failure of a required service does not affect dependents that are already running.
+  - If a required service never reached `Ready`, the dependent is not started and is marked `Failed`. This includes a required service that failed to load, was rejected before startup, or could not be spawned. The same then applies to services that require the dependent.
 
 ### `[Unit] Wants`
 
@@ -72,7 +75,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** One or more whitespace-separated service names.
 - **Default:** No ordering dependencies.
 - **Validation:** The value cannot be empty. Names must be unique within `After`, and a service cannot list itself. The same referenced service cannot be listed in both `After` and `Before` on one service.
-- **Implementation status:** **Implemented.** `After` creates a directed ordering edge from the referenced service to this service. The startup graph produces a deterministic topological order that places the referenced services before this service.
+- **Implementation status:** **Implemented.** A service whose `After` names a service that was not loaded is marked `Failed`. `After` creates a directed ordering edge from the referenced service to this service. The startup graph produces a deterministic topological order that places the referenced services before this service. `After` only orders services: it does not activate an `OnFailure` target that is waiting for a failure, and this service starts without waiting for such a target.
 
 ### `[Unit] Before`
 
@@ -81,7 +84,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** One or more whitespace-separated service names.
 - **Default:** No ordering dependencies.
 - **Validation:** The value cannot be empty. Names must be unique within `Before`, and a service cannot list itself. The same referenced service cannot be listed in both `After` and `Before` on one service.
-- **Implementation status:** **Implemented.** `Before` creates a directed ordering edge from this service to each referenced service. The startup graph produces a topological startup order that obeys these edges. Genuine ordering cycles are detected; their cycle members are excluded from the remaining startup order and marked `Failed`, while independent services can still start.
+- **Implementation status:** **Implemented.** A service whose `Before` names a service that was not loaded is marked `Failed`. `Before` creates a directed ordering edge from this service to each referenced service. The startup graph produces a topological startup order that obeys these edges. Genuine ordering cycles are detected; their cycle members are excluded from the remaining startup order and marked `Failed`, while independent services can still start. Like `After`, `Before` only orders services and does not activate a waiting `OnFailure` target.
 
 ### `[Unit] OnFailure`
 
@@ -89,14 +92,55 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Purpose:** Names services that are started when this service reaches its final `Failed` state.
 - **Format:** One or more whitespace-separated service names.
 - **Default:** No failure actions.
-- **Validation:** The value cannot be empty. Names must be unique within `OnFailure`, and a service cannot list itself. The parser does not verify that a referenced service exists.
+- **Validation:** The value cannot be empty. Names must be unique within `OnFailure`, and a service cannot list itself. The parser does not verify that a referenced service exists. A missing target is reported when the failure occurs and does not affect this service or the other targets.
 - **Implementation status:** **Implemented.**
 
-  - A service named in `OnFailure` is not started during normal boot. It waits until a service naming it is `Failed`.
-  - It does start during normal boot if an active service pulls it in through `Requires` or `Wants`. `After` and `Before` only order services and do not activate it. A service that is itself still waiting for a failure does not pull anything in.
-  - A service is `Failed` when it cannot be spawned, when its `RestartLimit` is exhausted, or when startup rejects it. An unsuccessful exit that is followed by a restart is not a final failure. An unsuccessful exit without a restart policy leaves the service `Exited`, not `Failed`, so it does not trigger `OnFailure`.
-  - The target's own `Requires`, `Wants` and ordering are respected. A target that has already been started is not started again.
-  - Targets are attempted independently. If one fails to start, the error is reported and the others are still attempted.
+  **When targets are started:**
+
+  Targets are started once, when the service becomes `Failed`, not after every unsuccessful process exit. A service becomes `Failed` when:
+
+  - its process cannot be spawned, either at the initial start or during an automatic restart. A failed spawn is not retried, whatever `Restart` and `RestartLimit` say;
+  - its process exits unsuccessfully after `RestartLimit` has been used up; or
+  - startup rejects it, for example because a required service did not reach `Ready`, a `Requires`, `After` or `Before` reference is missing, it is part of an ordering cycle, or it uses `Type=notify`.
+
+  The restart settings therefore decide whether an unsuccessful exit leads to `OnFailure`:
+
+  | Configuration | After an unsuccessful exit |
+  |---|---|
+  | `Restart=no` or omitted | The service stays `Exited`, not `Failed`. Targets are not started. |
+  | `Restart=always` or `on-failure`, no `RestartLimit` | The service is restarted every time. Targets are started only if a restart cannot spawn the process. |
+  | `Restart=always` or `on-failure`, with `RestartLimit` | The service is restarted until the limit is used up. The next unsuccessful exit makes it `Failed` and starts the targets. |
+
+  A successful exit never starts the targets.
+
+  **Interaction with normal startup:**
+
+  - A service named in `OnFailure` is not started during normal boot. It waits until at least one service naming it is `Failed`. Two services that are only named in each other's `OnFailure` therefore never start.
+  - It does start during normal boot if an active service pulls it in through `Requires` or `Wants`. A service that is itself still waiting for a failure does not pull anything in.
+  - `After` and `Before` only order services and do not activate a waiting target. A target may use `After` to name the service it handles, but this is not what starts it.
+  - The target's own `Requires`, `Wants` and ordering are respected when it is started. If a service it requires never reached `Ready`, the target becomes `Failed` as well.
+  - A target that has already been started is not started again, even if its process has since exited.
+  - Targets are attempted independently. If one fails to start, the error is reported and the others are still attempted. A target that becomes `Failed` starts its own `OnFailure` targets.
+  - If a unit file cannot be read or parsed, its `OnFailure` is not known. Services named only there are started during normal boot like any other service.
+
+  In this example, `recovery` is not started at boot. If every run of `application` exits unsuccessfully, `application` is restarted twice, and its third unsuccessful exit starts `recovery`:
+
+  ```ini
+  # application.service
+  [Unit]
+  OnFailure=recovery
+
+  [Service]
+  ExecStart=/usr/bin/application
+  Restart=on-failure
+  RestartLimit=2
+  ```
+
+  ```ini
+  # recovery.service
+  [Service]
+  ExecStart=/usr/bin/recovery
+  ```
 
 ### `[Service] Type`
 
@@ -163,10 +207,16 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 - **Section:** `[Service]`
 - **Purpose:** Selects when the service is restarted after its process exits.
-- **Format:** `no`, `always` or `on-failure`, case-insensitively. `on-failure` restarts the service unless it exits with code 0.
-- **Default:** `no`. The service is not automatically restarted.
+- **Format:** `no`, `always` or `on-failure`, case-insensitively.
+  - **`no`:** The service is never automatically restarted.
+  - **`always`:** The service is restarted after every exit, successful or not.
+  - **`on-failure`:** The service is restarted only after an unsuccessful exit.
+
+  An exit is successful only if the process exits with code 0. A non-zero exit code or termination by any signal is unsuccessful.
+
+- **Default:** `no`. Omitting `Restart` is the same as `Restart=no`.
 - **Validation:** Any other value is rejected. It may be specified only once. `RestartSec` and `RestartLimit` are rejected unless `Restart` is `always` or `on-failure`.
-- **Implementation status:** **Implemented.**
+- **Implementation status:** **Implemented.** A service that is not restarted stays `Exited`, even after an unsuccessful exit, unless its `RestartLimit` is exhausted. `Restart` reacts only to process exits: if the process cannot be spawned, at the initial start or during a restart, the service becomes `Failed` and is not retried.
 
 ### `[Service] RestartSec`
 
@@ -181,9 +231,18 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
   Examples: `5`, `5s`, `250ms`, `1.5min`, `2h`.
 
-- **Default:** The service is restarted immediately.
+- **Default:** The service is restarted immediately. `RestartSec=0` has the same effect.
 - **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected. It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
-- **Implementation status:** **Implemented.** Other services keep starting and restarting during the delay.
+- **Implementation status:** **Implemented.** The delay starts when Buginit handles the process exit and is the same for every restart. It does not apply to the initial start. The service is `Restarting` during the delay. The delay does not block Buginit: other services keep starting, exiting and restarting, including services ordered `After` the delayed one.
+
+  This service is restarted two seconds after each exit:
+
+  ```ini
+  [Service]
+  ExecStart=/usr/bin/worker
+  Restart=always
+  RestartSec=2s
+  ```
 
 ### `[Service] RestartLimit`
 
@@ -192,7 +251,20 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Format:** An unsigned 32-bit integer, for example `3` or `0`.
 - **Default:** No limit.
 - **Validation:** It must parse as a Rust `u32`. It may be specified only once and requires `Restart=always` or `Restart=on-failure`. Zero is valid and permits no restart after an unsuccessful exit.
-- **Implementation status:** **Implemented.** The initial start is not counted, and a successful exit resets the count. An unsuccessful exit after the limit has been used up makes the service `Failed`.
+- **Implementation status:** **Implemented.**
+
+  - The initial start is not counted. Only restarts after unsuccessful exits are counted, so with `Restart=always` a restart after a successful exit does not use up the limit.
+  - A successful exit resets the count to zero. Nothing else does: there is no time window, so running for a long time before the next unsuccessful exit does not reset it.
+  - An unsuccessful exit after the limit has been used up makes the service `Failed`. It is not restarted again, and its `OnFailure` targets are started.
+
+  With the following configuration, a service that always exits unsuccessfully runs four times: the initial start and three restarts. The fourth unsuccessful exit makes it `Failed`.
+
+  ```ini
+  [Service]
+  ExecStart=/usr/bin/worker
+  Restart=on-failure
+  RestartLimit=3
+  ```
 
 ## Complete example
 
@@ -224,13 +296,13 @@ RestartLimit=3
 
 - `Requires=database cache` declares the service's mandatory dependencies. The runtime starts both named services first and marks this service `Failed` if either does not reach `Ready`.
 - `Wants=network` attempts to start `network` before this service. `network` is optional: if it is missing, fails to spawn, or uses unsupported `notify` startup, this service can still become `Ready`. If `network` has its own `Requires`, those dependencies must reach `Ready` before `network` starts.
-- `After=database cache` and `Before=logger` participate in the startup graph's topological ordering. They do not make `database`, `cache`, or `logger` mandatory dependencies of this service unless those names are also listed in `Requires`.
-- `OnFailure=notify clean-up` starts both services once this service is `Failed`.
-- `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it.
+- `After=database cache` and `Before=logger` participate in the startup graph's topological ordering. They do not make `database`, `cache`, or `logger` mandatory dependencies of this service unless those names are also listed in `Requires`. All three must still be loaded, or this service is marked `Failed`.
+- `OnFailure=notify clean-up` starts both services once this service is `Failed`. `notify` here is a service name, unrelated to `Type=notify`.
+- `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it. As written, this service therefore becomes `Failed` during startup and its `OnFailure` targets are started. The restart settings would take effect only with `Type=simple`.
 - `ExecStart` invokes `/usr/bin/example` with `--verbose`, `--port`, and `8080` as arguments. The quoted `8080` remains a single argument.
 - `WorkingDirectory` and the environment settings are accepted and stored, but the process starter does not apply them yet.
 - `EnvironmentFile` stores `/etc/example/environment` and `/etc/example/local`; the files are not loaded yet.
-- `Restart=on-failure`, `RestartSec=5s`, and `RestartLimit=3` restart the service five seconds after an unsuccessful exit, at most three times in a row.
+- `Restart=on-failure`, `RestartSec=5s`, and `RestartLimit=3` would, with `Type=simple`, restart the service five seconds after an unsuccessful exit, at most three times in a row. The next unsuccessful exit would make it `Failed`.
 
 ## Configuration loading
 
@@ -242,9 +314,9 @@ The default configuration directory is `/etc/buginit/`. The loader:
 4. sorts matching paths lexically; and
 5. reads and parses each file in that order.
 
-Discovery is not recursive. A nested `.service` file is not loaded. If the directory does not exist, the loader returns an empty service list. Other directory-read or entry-inspection failures return an I/O error.
+Discovery is not recursive. A nested `.service` file is not loaded. If the directory does not exist or cannot be read, or an entry cannot be inspected, the loader returns an I/O error. Buginit then reports the error and stays running without starting any services.
 
-The service name is the filename stem: `database.service` produces the name `database`. The stem cannot be empty. Duplicate service names reject startup initialization, after configurations have been loaded.
+The service name is the filename stem: `database.service` produces the name `database`. The stem cannot be empty. If several files produce the same service name, all of them are reported and excluded, and the other services are still loaded.
 
 A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or semantic error in a file produces a configuration parse or validation error that includes the file path and relevant location or detail. The loader excludes the bad file and preserves valid service files in the partial report. This also means a contradictory `After`/`Before` declaration rejects only that service while valid services remain available to start.
 
@@ -256,15 +328,15 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | `[Unit] Wants` | **Implemented** — existing wanted services are recursively attempted before the dependent, their own mandatory dependencies are enforced, and missing, failed, or unsupported wanted services do not block the dependent. Optional cycles are deferred and retried. |
 | `[Unit] After` | **Implemented** — parsed, validated, and converted into startup graph ordering edges. |
 | `[Unit] Before` | **Implemented** — parsed, validated, and converted into startup graph ordering edges. |
-| `[Unit] OnFailure` | **Implemented** — targets wait for the final failure unless `Requires` or `Wants` pulls them into normal startup. |
+| `[Unit] OnFailure` | **Implemented** — targets wait for the service's final `Failed` state unless `Requires` or `Wants` pulls them into normal startup. |
 | `[Service] Type` | **Partially implemented** — `simple` reaches `Ready`; `notify` is rejected as unsupported. |
 | `[Service] ExecStart` | **Implemented** — executable and arguments are parsed and passed to `Command`. |
 | `[Service] WorkingDirectory` | **Parsed and stored, runtime behavior not implemented** — not applied to the child process. |
 | `[Service] Environment` | **Parsed and validated, runtime behavior not implemented** — not added to the child environment. |
 | `[Service] EnvironmentFile` | **Parsed and stored, runtime behavior not implemented** — files are not read. |
-| `[Service] Restart` | **Implemented** — `no`, `always` and `on-failure`. |
+| `[Service] Restart` | **Implemented** — `no` (default), `always` and `on-failure`. |
 | `[Service] RestartSec` | **Implemented** — delays restarts without blocking other services. |
-| `[Service] RestartLimit` | **Implemented** — limits consecutive restarts after unsuccessful exits. |
+| `[Service] RestartLimit` | **Implemented** — limits consecutive restarts after unsuccessful exits; exhausting it makes the service `Failed`. |
 
 ### Intentional future functionality
 
