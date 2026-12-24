@@ -1361,6 +1361,45 @@ mod tests {
     }
 
     #[test]
+    fn ordering_cycle_member_does_not_activate_an_on_failure_target_it_wants() {
+        // "first" and "second" are rejected for their ordering cycle. "base" is healthy.
+        let base = service_with_on_failure("base", &["recovery"], None, None);
+        let mut first = service("first");
+        first.startup.after = vec!["second".to_string()];
+        first.startup.wants = vec!["recovery".to_string()];
+        let mut second = service_with_on_failure("second", &["alert"], None, None);
+        second.startup.after = vec!["first".to_string()];
+
+        for (wants, expected) in [
+            (false, vec!["alert", "base"]),
+            (true, vec!["alert", "application", "base"]),
+        ] {
+            let mut application = service("application");
+            let pulled_in = vec!["first".to_string()];
+            if wants {
+                application.startup.wants = pulled_in;
+            } else {
+                application.startup.requires = pulled_in;
+            }
+            let (coordinator, mut registry) = prepare(&[
+                application,
+                base.clone(),
+                first.clone(),
+                second.clone(),
+                service("recovery"),
+                service("alert"),
+            ]);
+
+            // The rejected services are Failed, so their own targets do start.
+            assert_eq!(start_all(&coordinator, &mut registry, &[]), expected);
+            assert_eq!(registry.state("recovery"), Some(ServiceState::Pending));
+
+            registry.mark_failed("base");
+            assert_eq!(start_all(&coordinator, &mut registry, &[]), ["recovery"]);
+        }
+    }
+
+    #[test]
     fn triggered_on_failure_targets_keep_their_ordering() {
         let base = service_with_on_failure("base", &["second", "first"], None, None);
         let mut second = service("second");

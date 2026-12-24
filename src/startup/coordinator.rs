@@ -312,6 +312,9 @@ impl StartupCoordinator {
     /// other services are active from boot. Active services also activate what
     /// they pull in through `Requires` and `Wants`, but not through `After` or
     /// `Before`, which only order services.
+    ///
+    /// Members of an ordering cycle are not in the startup order. They are never
+    /// started, so they are not active and do not activate anything either.
     fn active_services(&self, registry: &process::ServiceRegistry) -> HashSet<&str> {
         let waits_for_failure = |name: &String| {
             let mut triggers = self
@@ -325,17 +328,19 @@ impl StartupCoordinator {
                 })
         };
 
-        let mut to_visit = self
+        let startable = self
             .startup_order
             .iter()
-            .map(|&index| &self.configurations[index])
+            .map(|&index| &self.configurations[index]);
+        let mut to_visit = startable
+            .clone()
             .filter(|service| !waits_for_failure(&service.name))
             .collect::<Vec<_>>();
         let mut active = HashSet::new();
 
         while let Some(service) = to_visit.pop() {
             if active.insert(service.name.as_str()) {
-                to_visit.extend(self.configurations.iter().filter(|other| {
+                to_visit.extend(startable.clone().filter(|other| {
                     service.startup.requires.contains(&other.name)
                         || service.startup.wants.contains(&other.name)
                 }));
