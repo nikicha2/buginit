@@ -1,9 +1,15 @@
+// Only the thread in `console.rs` may use the console. Everything else uses `log!`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod config;
+mod console;
 mod event_loop;
 mod process;
 mod startup;
 mod startup_graph;
 mod supervision;
+
+use console::log;
 
 fn keep_pid1_alive() -> ! {
     loop {
@@ -12,12 +18,14 @@ fn keep_pid1_alive() -> ! {
 }
 
 fn main() {
+    console::start();
+
     let report = match config::loader::load_service_configs(std::path::Path::new(
         config::loader::DEFAULT_CONFIG_DIRECTORY,
     )) {
         Ok(report) => report,
         Err(error) => {
-            eprintln!(
+            log!(
                 "Buginit configuration error: failed to load service configurations from {}: {error}",
                 config::loader::DEFAULT_CONFIG_DIRECTORY
             );
@@ -26,7 +34,7 @@ fn main() {
     };
 
     for error in &report.errors {
-        eprintln!("Buginit configuration error: {error}");
+        log!("Buginit configuration error: {error}");
     }
 
     let coordinator = match startup::StartupCoordinator::prepare(&report.services) {
@@ -36,14 +44,14 @@ fn main() {
                 error,
                 startup::StartupCoordinatorError::GraphConstruction(_)
             ) {
-                eprintln!("Buginit fatal startup graph error: {error}");
-                eprintln!("No services were started and service states are unavailable.");
+                log!("Buginit fatal startup graph error: {error}");
+                log!("No services were started and service states are unavailable.");
             } else {
-                eprintln!("Buginit fatal startup error: {error}");
-                eprintln!("No service states will be reported. PID 1 will remain alive.");
+                log!("Buginit fatal startup error: {error}");
+                log!("No service states will be reported. PID 1 will remain alive.");
                 keep_pid1_alive();
             }
-            eprintln!("PID 1 will remain alive.");
+            log!("PID 1 will remain alive.");
             keep_pid1_alive();
         }
     };
@@ -51,7 +59,7 @@ fn main() {
     let (wakeups, watcher_handle, watcher_thread) = match process::start_child_watcher() {
         Ok(watcher) => watcher,
         Err(error) => {
-            eprintln!("Buginit process error: failed to start the child watcher: {error}");
+            log!("Buginit process error: failed to start the child watcher: {error}");
             keep_pid1_alive();
         }
     };
@@ -63,13 +71,13 @@ fn main() {
         .collect::<Vec<_>>();
 
     let mut registry = coordinator.initialize_registry(&failed_service_names);
-    println!("Service states: {:?}", registry.states());
+    log!("Service states: {:?}", registry.states());
 
     event_loop::run(wakeups, &coordinator, &mut registry);
 
     watcher_handle.close();
     if let Err(error) = watcher_thread.join() {
-        eprintln!("Buginit process error: child watcher thread panicked: {error:?}");
+        log!("Buginit process error: child watcher thread panicked: {error:?}");
     }
 
     keep_pid1_alive();

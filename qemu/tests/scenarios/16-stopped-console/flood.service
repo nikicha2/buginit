@@ -1,0 +1,7 @@
+[Unit]
+OnFailure=continue-console
+
+[Service]
+ExecStart=/bin/flood
+Restart=on-failure
+RestartLimit=2500

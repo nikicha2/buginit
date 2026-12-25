@@ -1,0 +1,9 @@
+#!/bin/sh
+# The first run stops the console and makes it non-blocking. Every run fails, so Buginit has
+# more messages than can wait for the console.
+
+if [ ! -e /run/test-service/stopped ]; then
+    echo > /run/test-service/stopped
+    /bin/console-control stop
+fi
+exit 1

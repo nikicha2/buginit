@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::config::loader::load_service_configs;
 use crate::config::{ConfigError, ServiceConfig, ServiceType};
+use crate::console::log;
 use crate::process;
 use crate::startup_graph::{RelationshipType, StartupGraph, StartupGraphError};
 
@@ -179,15 +180,15 @@ impl StartupCoordinator {
                     service,
                     relationship: RelationshipType::Wants,
                     reference,
-                } => eprintln!(
+                } => log!(
                     "Buginit configuration error: service '{service}' Wants missing service '{reference}'; it can still start"
                 ),
                 StartupGraphError::MissingReference { .. } => {
-                    eprintln!(
+                    log!(
                         "Buginit configuration error: {reason}; service marked Failed and rejected"
                     );
                 }
-                StartupGraphError::DuplicateServiceName(name) => eprintln!(
+                StartupGraphError::DuplicateServiceName(name) => log!(
                     "Buginit configuration error: duplicate service name '{name}'; all instances marked Failed"
                 ),
                 StartupGraphError::OrderingCycle(_) => {}
@@ -200,7 +201,7 @@ impl StartupCoordinator {
                     matches!(reason, StartupGraphError::MissingReference { service: name, .. } if name == &service.name)
                 })
             {
-                eprintln!(
+                log!(
                     "Buginit configuration error: service '{}' Requires a rejected service; service marked Failed and rejected",
                     service.name
                 );
@@ -218,7 +219,7 @@ impl StartupCoordinator {
         let (startup_order, ordering_cycle_members) = match graph.startup_order() {
             Ok(order) => (order, Vec::new()),
             Err(StartupGraphError::OrderingCycle(cycle_members)) => {
-                eprintln!(
+                log!(
                     "Buginit startup graph error: ordering cycle detected among services: {:?}",
                     cycle_members
                 );
@@ -393,7 +394,7 @@ impl StartupCoordinator {
             ) {
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("Buginit startup error: {error}");
+                    log!("Buginit startup error: {error}");
                 }
             }
 
@@ -464,7 +465,7 @@ impl StartupCoordinator {
             ) {
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("Buginit startup error: {error}");
+                    log!("Buginit startup error: {error}");
                     visiting.clear();
                 }
             };
@@ -581,7 +582,7 @@ impl StartupCoordinator {
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    eprintln!("Buginit startup error: {error}");
+                    log!("Buginit startup error: {error}");
                     visiting.pop();
                     return Ok(TraversalOutcome::Normal);
                 }
@@ -605,7 +606,7 @@ impl StartupCoordinator {
                 ) {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        eprintln!("Buginit startup error: {error}");
+                        log!("Buginit startup error: {error}");
                         registry.mark_failed(&service.name);
                         visiting.pop();
                         return Ok(TraversalOutcome::Normal);
@@ -630,9 +631,10 @@ impl StartupCoordinator {
                     Some(process::ServiceState::Failed)
                     | Some(process::ServiceState::Exited(_))
                     | None => {
-                        println!(
+                        log!(
                             "Cannot start {}: required service {} did not reach Ready",
-                            service.name, required_name
+                            service.name,
+                            required_name
                         );
                         registry.mark_failed(&service.name);
                     }
@@ -652,7 +654,7 @@ impl StartupCoordinator {
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
-                eprintln!("Buginit startup error: {error}");
+                log!("Buginit startup error: {error}");
                 TraversalOutcome::Normal
             }
         };
@@ -678,10 +680,11 @@ impl StartupCoordinator {
         }
 
         match spawn(service, registry) {
-            Ok(pid) => println!("Starting {} with PID {}", service.name, pid),
-            Err(error) => eprintln!(
+            Ok(pid) => log!("Starting {} with PID {}", service.name, pid),
+            Err(error) => log!(
                 "Buginit process error: failed to spawn service '{}' executable '{}': {error}",
-                service.name, service.execution.program
+                service.name,
+                service.execution.program
             ),
         }
 
@@ -718,7 +721,7 @@ impl StartupCoordinator {
                 ) {
                     Ok(TraversalOutcome::Deferred) => deferred = true,
                     Ok(TraversalOutcome::Normal) => {}
-                    Err(error) => eprintln!("Buginit startup error: {error}"),
+                    Err(error) => log!("Buginit startup error: {error}"),
                 }
             }
         }

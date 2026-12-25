@@ -1,0 +1,10 @@
+#!/bin/sh
+# The tenth run makes the console available.
+
+cd /run/test-service
+echo >> runs
+if [ "$(/bin/busybox wc -l < runs)" -eq 10 ]; then
+    /bin/busybox mount -t devtmpfs devtmpfs /dev
+    echo "TEST the tenth run has made the console available" > /dev/console
+fi
+exit 1

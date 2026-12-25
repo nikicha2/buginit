@@ -1,0 +1,12 @@
+#!/bin/sh
+# Only this lets the console continue. So Buginit has to handle all exits of flood before.
+# Afterwards, it prints the flags of all descriptors of Buginit.
+
+/bin/console-control continue
+
+# Standard output is still non-blocking, so this uses a descriptor of its own.
+exec > /dev/console
+for descriptor in /proc/1/fd/*; do
+    flags=$(/bin/busybox grep flags "/proc/1/fdinfo/${descriptor##*/}")
+    echo "TEST $(/bin/busybox readlink "$descriptor") $flags"
+done

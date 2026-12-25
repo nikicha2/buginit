@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts Buginit when nobody can start a thread or a process any more. Its output goes to a
+# pipe without a reader, so it must neither fail when it writes there nor wait for a reader.
+
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mkfifo /run/pipe
+# Without this descriptor, the shell itself would wait for a reader below.
+exec 3<> /run/pipe
+
+# The lowest possible limit. The threads of the kernel alone are more than that.
+echo 20 > /proc/sys/kernel/threads-max
+exec /bin/buginit > /run/pipe 2>&1 3>&-

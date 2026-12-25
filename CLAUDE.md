@@ -37,6 +37,7 @@ Behavior that spans several modules:
 
 - `Requires` and `Wants` are not graph edges. The coordinator resolves them by recursive traversal (`start_config_with`), which returns `Deferred` to retry later and tells optional (`Wants`) cycles apart from mandatory ones.
 - Every service process calls `setsid` before `exec` (`service_starter.rs`), so its PID is also the ID of its session and process group. Never signal the group after its leader has been reaped: once it is empty, another group can get the same ID.
+- All messages go through `log!` (`console.rs`), because writing to the console can fail or block for any length of time. The macro only adds a message to a queue of limited size, which drops and counts the oldest ones when it is full. A thread writes them and handles all errors. It opens the console itself: services share the standard streams with Buginit and can make them non-blocking.
 - A `simple` service is `Ready` as soon as it spawns. `Requires` checks `has_reached_ready`, so a dependency that has since exited still counts. `notify` services are marked `Failed` as unsupported.
 - `mark_failed` queues the transition that triggers `OnFailure`. A target starts only if it is still `Pending`. Normal startup skips services that are only `OnFailure` targets until a service naming them is `Failed` (`active_services`); `Requires`/`Wants` from an active service still start them, `After`/`Before` do not.
 - Restarts spawn directly from the event loop without going through the coordinator. Only unsuccessful exits count against `RestartLimit`, and a successful exit resets the count. A failed respawn marks the service `Failed` and is not retried.
@@ -45,6 +46,7 @@ Behavior that spans several modules:
 ## Constraints
 
 - PID 1 must never exit or panic. Fatal errors in `main.rs` end in `keep_pid1_alive()`, and a single service's failure must not stop unrelated services.
+- Never use `println!` or `eprintln!`, use `log!`. They can block the event loop, and panic if the console fails. `cargo clippy` rejects them.
 - Spawning is injected as a closure (`*_with_spawn`, `start_service_with`) so tests can use fake PIDs. Follow this for new code that starts processes.
 
 ## Development Guidelines

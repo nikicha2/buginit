@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::{
+    console::log,
     process::{ExitedChild, ProcessExit, ScheduledRestart, ServiceRegistry},
     startup::StartupCoordinator,
 };
@@ -14,7 +15,7 @@ use crate::{
 const MAX_PROCESSES: usize = 4 * 1024 * 1024;
 
 /// Shortest time between two messages about orphans. A service can leave thousands of them
-/// behind per second, and so many messages would hold up every service on a slow console.
+/// behind per second, and so many messages would crowd out all others on a slow console.
 const ORPHAN_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Longest wait for a wake-up. Each pass looks for exited children anyway, so a
@@ -36,8 +37,8 @@ fn attempt_restart<F>(
     }
 
     match spawn(configuration, registry) {
-        Ok(new_pid) => println!("Restarting {service_name} with PID {new_pid}"),
-        Err(error) => eprintln!(
+        Ok(new_pid) => log!("Restarting {service_name} with PID {new_pid}"),
+        Err(error) => log!(
             "Buginit process error: failed to restart service '{service_name}' executable '{}': {error}",
             configuration.execution.program
         ),
@@ -76,7 +77,7 @@ fn handle_exit_with_spawn_at<F>(
             {
                 registry.cancel_scheduled_restart(&service_name);
                 registry.mark_failed(&service_name);
-                eprintln!(
+                log!(
                     "Buginit restart limit exhausted for service '{service_name}' at limit {limit}; no further restart will be attempted"
                 );
             } else {
@@ -86,7 +87,7 @@ fn handle_exit_with_spawn_at<F>(
                     // The parser rejects such delays, but time has passed since then.
                     let Some(due) = now.checked_add(delay) else {
                         registry.mark_failed(&service_name);
-                        eprintln!(
+                        log!(
                             "Buginit cannot schedule a restart of service '{service_name}': its RestartSec is outside the representable range"
                         );
                         process_failed_transitions_with_spawn(coordinator, registry, spawn);
@@ -97,7 +98,7 @@ fn handle_exit_with_spawn_at<F>(
                         counts_as_unsuccessful_attempt,
                     };
                     if !registry.schedule_restart(&service_name, scheduled) {
-                        println!(
+                        log!(
                             "Service {service_name} already has a scheduled restart; duplicate ignored"
                         );
                     }
@@ -113,7 +114,7 @@ fn handle_exit_with_spawn_at<F>(
             }
         }
     } else {
-        eprintln!("Received exit event for unknown service configuration {service_name}");
+        log!("Received exit event for unknown service configuration {service_name}");
     }
 
     process_failed_transitions_with_spawn(coordinator, registry, spawn);
@@ -153,7 +154,7 @@ fn process_due_restarts<F>(
                 spawn,
             );
         } else {
-            eprintln!("Scheduled restart has unknown service configuration {service_name}");
+            log!("Scheduled restart has unknown service configuration {service_name}");
         }
     }
 
@@ -175,7 +176,7 @@ where
     match start_next(registry) {
         Ok(made_progress) => made_progress,
         Err(error) => {
-            eprintln!("Buginit fatal startup error: {error}");
+            log!("Buginit fatal startup error: {error}");
             *startup_active = false;
             false
         }
@@ -211,13 +212,13 @@ fn process_failed_transitions_with_spawn<F>(
 
             for target_name in &configuration.supervision.on_failure {
                 match coordinator.start_on_failure_target_with_spawn(target_name, registry, spawn) {
-                    Ok(true) => println!(
+                    Ok(true) => log!(
                         "OnFailure target '{target_name}' started as a consequence of '{failed_name}'"
                     ),
-                    Ok(false) => eprintln!(
+                    Ok(false) => log!(
                         "OnFailure target '{target_name}' for failed service '{failed_name}' was not started (missing, invalid, already active/failed, or its dependencies are not ready)"
                     ),
-                    Err(error) => eprintln!(
+                    Err(error) => log!(
                         "OnFailure target '{target_name}' for failed service '{failed_name}' failed to start: {error}"
                     ),
                 }
@@ -249,7 +250,7 @@ where
             },
             Ok(None) => break,
             Err(error) => {
-                eprintln!("Reaper error: {error}");
+                log!("Reaper error: {error}");
                 break;
             }
         }
@@ -305,7 +306,7 @@ where
     };
 
     for (pid, (service_name, process_exit)) in services {
-        println!("Service {service_name} (PID {pid}) {process_exit}");
+        log!("Service {service_name} (PID {pid}) {process_exit}");
         handle_exit_with_spawn((service_name, process_exit), coordinator, registry, spawn);
     }
 
@@ -359,7 +360,7 @@ pub(crate) fn run(
         if let Some(count) =
             take_orphans_to_report(&mut exited.orphans, &mut next_orphan_report, Instant::now())
         {
-            eprintln!("Orphaned processes reaped: {count}");
+            log!("Orphaned processes reaped: {count}");
         }
 
         if continue_at_once {
@@ -1546,6 +1547,68 @@ mod tests {
             !exited.services.is_empty(),
             "the event stream must not have ended"
         );
+    }
+
+    #[test]
+    fn services_exit_and_restart_while_the_console_is_blocked() {
+        use crate::console::{MAX_WAITING, QUEUE, write_messages};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixStream,
+        };
+
+        // Nothing more fits into this console until somebody reads from the other end.
+        let (mut console, other_end) = UnixStream::pair().unwrap();
+        console.set_nonblocking(true).unwrap();
+        while console.write(&[b'.'; 4096]).is_ok() {}
+        console.set_nonblocking(false).unwrap();
+        std::thread::spawn(move || write_messages(&QUEUE, move || console.try_clone()));
+
+        // This runs on another thread, so that the test fails if the event loop is blocked.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let service = service_with_restart("restless", Some(RestartPolicy::Always));
+            let (coordinator, mut registry) = prepare(&[service]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut exited = ExitedChildren::default();
+            let mut pid = 0;
+            // Each run causes two messages, so there are far more than can wait.
+            while pid < MAX_WAITING as libc::pid_t {
+                run_pass(
+                    &mut |registry| reap_next(&rx, registry),
+                    &mut exited,
+                    &coordinator,
+                    &mut registry,
+                    &mut true,
+                    &mut |service, registry| {
+                        // The new process exits before the event loop continues.
+                        pid += 1;
+                        tx.send((pid, 0)).unwrap();
+                        crate::process::start_service_with(service, registry, |_service| {
+                            Ok(pid as u32)
+                        })
+                    },
+                );
+            }
+            done.send(()).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(10));
+
+        // From now on, the console works, so that no other test can be blocked by it either.
+        let (arrived, arrival) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut missing = vec!["Service restless (PID ", "Restarting restless with PID "];
+            for line in BufReader::new(other_end).lines().map_while(Result::ok) {
+                missing.retain(|start| !line.starts_with(start));
+                if missing.is_empty() {
+                    let _ = arrived.send(());
+                }
+            }
+        });
+
+        assert_eq!(result, Ok(()), "the event loop is blocked");
+        let result = arrival.recv_timeout(Duration::from_secs(10));
+        assert_eq!(result, Ok(()), "some of its messages go somewhere else");
     }
 
     #[test]

@@ -5,13 +5,15 @@ Usage: run.py [SCENARIO...]    (a scenario name or a prefix of it, e.g. "05")
 
 Every scenario gets its own virtual machine. It uses the kernel and root
 filesystem of `make run`, with /etc/buginit replaced by the unit files in
-scenarios/<name>/. Other files there are installed in /bin. Run it through
+scenarios/<name>/. Other files there are installed in /bin, Rust programs after
+compiling them, and a file called init replaces /init. Run it through
 `make test-qemu`, which builds Buginit first.
 
 A file NAME@COUNT.service in a scenario is not a Buginit feature. This script turns
 it into the services NAME-1 to NAME-COUNT and replaces %i with their number.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -368,6 +370,59 @@ def check_slow_cleanup(log):
     )
 
 
+def check_stopped_console(log):
+    # The service states, the start of flood, its 2501 exits and 2500 restarts, its
+    # restart limit, and the start of continue-console, the reason for it and its exit.
+    expected = 1 + 1 + 2501 + 2500 + 1 + 3
+    printed = log.count(
+        r"Service states: |Starting \S+ with PID|Service \S+ \(PID|Restarting \S+ with PID"
+        r"|restart limit exhausted|OnFailure target"
+    )
+    lost = sum(map(int, re.findall(r"messages lost: (\d+)", log.text)))
+    yield (
+        "every message is either printed or counted as lost",
+        lost > 0 and printed + lost == expected,
+        f"{printed} printed and {lost} counted as lost, but {expected} expected",
+    )
+    pids = [int(pid) for pid in re.findall(r"Restarting flood with PID (\d+)", log.text)]
+    yield (
+        "the printed messages are in their original order",
+        pids == sorted(pids),
+        "the PIDs of the restarts do not always increase",
+    )
+    yield (
+        "the newest messages are not lost, so flood is reported as Failed",
+        log.count(limit_exhausted("flood")) == 1,
+        "the exhausted restart limit is not reported",
+    )
+    yield triggered_once(log, "continue-console", "flood")
+    flags = re.findall(r"TEST /dev/console flags:\s+(\d+)", log.text)
+    yield (
+        "flood has made the inherited descriptors non-blocking, but not Buginit's own one",
+        [bool(int(octal, 8) & os.O_NONBLOCK) for octal in flags] == [True] * 3 + [False],
+        f"flags: {' '.join(flags) or 'none'}",
+    )
+
+
+def check_no_console(log):
+    yield (
+        "ticker is restarted although there is no console",
+        log.count("TEST the tenth run has made the console available") == 1,
+        "its tenth run did not happen",
+    )
+    # This includes the restarts before that.
+    yield restarts_are(log, "ticker", 20)
+    yield limit_reached_after(log, "ticker", 21)
+
+
+def check_no_threads(log):
+    yield (
+        "Buginit reports that it cannot start the logging thread",
+        log.count("failed to start the logging thread") == 1,
+        "there is no such message",
+    )
+
+
 # name: (behavior under test, last expected event, checks)
 SCENARIOS = {
     "01-restart-always": (
@@ -456,6 +511,21 @@ SCENARIOS = {
         lambda log: len(log.runs("slow")) > 1 and log.count("the cleanup can finish"),
         check_slow_cleanup,
     ),
+    "16-stopped-console": (
+        "A stopped and non-blocking console holds up neither restarts nor OnFailure",
+        lambda log: log.exits("continue-console"),
+        check_stopped_console,
+    ),
+    "17-no-console": (
+        "Without a console and /dev/null, services run, and the messages appear later",
+        lambda log: log.count(limit_exhausted("ticker")),
+        check_no_console,
+    ),
+    "18-no-threads": (
+        "PID 1 stays alive even if it cannot start any thread",
+        lambda log: log.count("failed to start"),
+        check_no_threads,
+    ),
 }
 
 
@@ -477,6 +547,15 @@ def pack_rootfs():
     return pack(ROOTFS, [path.relative_to(ROOTFS) for path in paths])
 
 
+def compile_program(source, program):
+    """Compile a Rust program for the same target as Buginit."""
+    subprocess.run(
+        ["rustc", "--edition=2024", "--target=x86_64-unknown-linux-musl"]
+        + ["-Cstrip=symbols", "-o", program, source],
+        check=True,
+    )
+
+
 def pack_scenario(name):
     """The files that a scenario adds to the root filesystem."""
     with tempfile.TemporaryDirectory() as temporary:
@@ -486,7 +565,11 @@ def pack_scenario(name):
             (root / directory).mkdir(parents=True)
         shutil.copy(TESTS / "test-service", root / "bin")
         for file in (TESTS / "scenarios" / name).iterdir():
-            if file.suffix != ".service":
+            if file.name == "init":
+                shutil.copy(file, root)
+            elif file.suffix == ".rs":
+                compile_program(file, root / "bin" / file.stem)
+            elif file.suffix != ".service":
                 shutil.copy(file, root / "bin")
             elif "@" not in file.stem:
                 shutil.copy(file, root / "etc" / "buginit")
@@ -570,7 +653,7 @@ def main():
     names = [name for name in SCENARIOS if not prefixes or name.startswith(prefixes)]
     if not names:
         sys.exit(f"No such scenario. Available: {', '.join(SCENARIOS)}")
-    for tool in ("cpio", "qemu-system-x86_64"):
+    for tool in ("cpio", "qemu-system-x86_64", "rustc"):
         if not shutil.which(tool):
             sys.exit(f"Error: {tool} is not installed")
     for path in (KERNEL, ROOTFS / "bin" / "buginit"):
