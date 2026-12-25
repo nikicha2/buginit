@@ -33,6 +33,8 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 | `Restart` | Defines the conditions under which Buginit should restart a service. |
 | `RestartSec` | Defines the delay before each automatic restart. |
 | `RestartLimit` | Defines the maximum number of consecutive automatic restarts after unsuccessful exits. |
+| `StartLimitInterval` | Defines the period of time to which `StartLimitBurst` applies. |
+| `StartLimitBurst` | Defines the maximum number of start attempts within `StartLimitInterval`. |
 
 ## Attribute reference
 
@@ -121,10 +123,11 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   Targets are started once, when the service becomes `Failed`, not after every unsuccessful process exit. A service becomes `Failed` when:
 
   - its process cannot be spawned, either at the initial start or during an automatic restart. A failed spawn is not retried, whatever `Restart` and `RestartLimit` say;
-  - its process exits unsuccessfully after `RestartLimit` has been used up; or
+  - its process exits unsuccessfully after `RestartLimit` has been used up;
+  - a restart is due, even after a successful exit, but the [start limit](#service-startlimitinterval-and-startlimitburst) does not allow another start; or
   - startup rejects it, for example because a required service did not reach `Ready`, a `Requires`, `After` or `Before` reference is missing, it is part of an ordering cycle, or it uses `Type=notify`.
 
-  The restart settings therefore decide whether an unsuccessful exit leads to `OnFailure`:
+  Without a start limit, the restart settings therefore decide whether an unsuccessful exit leads to `OnFailure`:
 
   | Configuration | After an unsuccessful exit |
   |---|---|
@@ -132,7 +135,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   | `Restart=always` or `on-failure`, no `RestartLimit` | The service is restarted every time. Targets are started only if a restart cannot spawn the process. |
   | `Restart=always` or `on-failure`, with `RestartLimit` | The service is restarted until the limit is used up. The next unsuccessful exit makes it `Failed` and starts the targets. |
 
-  A successful exit never starts the targets.
+  A successful exit by itself never starts the targets. With `Restart=always`, they are started if the restart that follows cannot spawn the process or is rejected by the start limit.
 
   **Interaction with normal startup:**
 
@@ -290,7 +293,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 - **Default:** `no`. Omitting `Restart` is the same as `Restart=no`.
 - **Validation:** Any other value is rejected. It may be specified only once. `RestartSec` and `RestartLimit` are rejected unless `Restart` is `always` or `on-failure`.
-- **Implementation status:** **Implemented.** A service that is not restarted stays `Exited`, even after an unsuccessful exit, unless its `RestartLimit` is exhausted. Before a restart, Buginit kills what the previous run has left behind (see [Process cleanup](#process-cleanup)). `Restart` reacts only to process exits: if the process cannot be spawned, at the initial start or during a restart, the service becomes `Failed` and is not retried.
+- **Implementation status:** **Implemented.** A service that is not restarted stays `Exited`, even after an unsuccessful exit, unless `RestartLimit` or the [start limit](#service-startlimitinterval-and-startlimitburst) prevents a restart. Before a restart, Buginit kills what the previous run has left behind (see [Process cleanup](#process-cleanup)). `Restart` reacts only to process exits: if the process cannot be spawned, at the initial start or during a restart, the service becomes `Failed` and is not retried.
 
 ### `[Service] RestartSec`
 
@@ -305,7 +308,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
   Examples: `5`, `5s`, `250ms`, `1.5min`, `2h`.
 
-- **Default:** The service is restarted immediately. `RestartSec=0` has the same effect. Set a delay if the service may exit right after its start. Otherwise it can be restarted more than a thousand times per second, which takes a lot of CPU time and can use up the memory of the whole system, so that the kernel panics. If this causes more messages than the console can print, Buginit drops the oldest waiting ones and prints how many are lost.
+- **Default:** The service is restarted immediately. `RestartSec=0` has the same effect. Set a delay or a [start limit](#service-startlimitinterval-and-startlimitburst) if the service may exit right after its start. Otherwise it can be restarted more than a thousand times per second, which takes a lot of CPU time and can use up the memory of the whole system, so that the kernel panics. If this causes more messages than the console can print, Buginit drops the oldest waiting ones and prints how many are lost.
 - **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected, as are values too large for a restart time to be calculated (about 292 billion years). It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
 - **Implementation status:** **Implemented.** The delay starts when Buginit handles the process exit, after the [process cleanup](#process-cleanup), and is the same for every restart. It does not apply to the initial start. The service is `Restarting` during the delay. The delay does not block Buginit: other services keep starting, exiting and restarting, including services ordered `After` the delayed one.
 
@@ -327,7 +330,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Validation:** It must parse as a Rust `u32`. It may be specified only once and requires `Restart=always` or `Restart=on-failure`. Zero is valid and permits no restart after an unsuccessful exit.
 - **Implementation status:** **Implemented.**
 
-  - The initial start is not counted. Only restarts after unsuccessful exits are counted, so with `Restart=always` a restart after a successful exit does not use up the limit.
+  - The initial start is not counted. Only restarts after unsuccessful exits are counted, so with `Restart=always` a restart after a successful exit does not use up the limit. A [start limit](#service-startlimitinterval-and-startlimitburst) counts these starts as well.
   - A successful exit resets the count to zero. Nothing else does: there is no time window, so running for a long time before the next unsuccessful exit does not reset it.
   - An unsuccessful exit after the limit has been used up makes the service `Failed`. It is not restarted again, and its `OnFailure` targets are started.
 
@@ -338,6 +341,32 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   ExecStart=/usr/bin/worker
   Restart=on-failure
   RestartLimit=3
+  ```
+
+### `[Service] StartLimitInterval` and `StartLimitBurst`
+
+- **Section:** `[Service]`
+- **Purpose:** Together, they are the start limit of the service: at most `StartLimitBurst` start attempts are allowed within any period of `StartLimitInterval`. This also ends a restart loop in which every run exits successfully. `RestartLimit` does not count such restarts.
+- **Format:** `StartLimitInterval` is a duration in the format of [`RestartSec`](#service-restartsec). `StartLimitBurst` is an integer from 1 to 65535.
+- **Default:** No limit.
+- **Validation:** Both must be specified and greater than zero, or both be omitted. Each may be specified only once. They do not require `Restart`, but have no effect without it, because the service is then started only once.
+- **Implementation status:** **Implemented.**
+
+  - Every attempt to start the service counts: the initial start and all automatic restarts, whether or not the process can be spawned, and however it exits. A successful exit does not reset the count. Every service has its own count.
+  - An attempt counts until `StartLimitInterval` has passed since it was made. The time is measured with a monotonic clock, so changes of the system time have no effect.
+  - If `StartLimitBurst` attempts still count when a restart is due, the restart is rejected. The service becomes `Failed`, even if its last exit was successful, and its `OnFailure` targets are started.
+  - The end of the interval does not start or change anything by itself. For a service that is running or waiting for its restart, it only means that older attempts no longer count at the next restart. A service that is already `Failed` is not started again before the next boot.
+  - `RestartSec` is not affected: the start limit is checked when the delay is over. If `RestartSec` multiplied by `StartLimitBurst` is at least `StartLimitInterval`, no restart is ever rejected.
+  - `RestartLimit` is not affected either. It has its own count and is checked first, when the process exits. The limit that is exceeded first makes the service `Failed`.
+
+  With the following configuration, a service that always exits right after its start runs five times, the initial start and four restarts, and then becomes `Failed`. If every run lasts at least 12 seconds, the service is restarted every time.
+
+  ```ini
+  [Service]
+  ExecStart=/usr/bin/worker
+  Restart=always
+  StartLimitInterval=1min
+  StartLimitBurst=5
   ```
 
 ## Process cleanup
@@ -400,6 +429,8 @@ EnvironmentFile=/etc/example/environment /etc/example/local
 Restart=on-failure
 RestartSec=5s
 RestartLimit=3
+StartLimitInterval=1min
+StartLimitBurst=3
 ```
 
 `Description` is intentionally omitted because Buginit rejects it.
@@ -410,10 +441,11 @@ RestartLimit=3
 - `Wants=network` attempts to start `network` before this service. `network` is optional: if it is missing, fails to spawn, or uses unsupported `notify` startup, this service can still become `Ready`. If `network` has its own `Requires`, those dependencies must reach `Ready` before `network` starts.
 - `After=database cache` and `Before=logger` participate in the startup graph's topological ordering. They do not make `database`, `cache`, or `logger` mandatory dependencies of this service unless those names are also listed in `Requires`. All three must still be loaded, or this service is marked `Failed`.
 - `OnFailure=notify clean-up` starts both services once this service is `Failed`. `notify` here is a service name, unrelated to `Type=notify`.
-- `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it. As written, this service therefore becomes `Failed` during startup and its `OnFailure` targets are started. The restart settings would take effect only with `Type=simple`.
+- `Type=notify` is accepted and stored, but runtime startup rejects it as unsupported and does not spawn it. As written, this service therefore becomes `Failed` during startup and its `OnFailure` targets are started. The restart settings and the start limit would take effect only with `Type=simple`.
 - `ExecStart` invokes `/usr/bin/example` with `--verbose`, `--port`, and `8080` as arguments. The quoted `8080` remains a single argument.
 - `WorkingDirectory` is applied to the child process. The environment settings are accepted and stored; `Environment` is applied to the child, while `EnvironmentFile` is loaded before spawn.
 - `Restart=on-failure`, `RestartSec=5s`, and `RestartLimit=3` would, with `Type=simple`, restart the service five seconds after an unsuccessful exit, at most three times in a row. The next unsuccessful exit would make it `Failed`.
+- `StartLimitInterval=1min` and `StartLimitBurst=3` would allow only three starts within a minute, including the initial one. If every run failed right after its start, the third restart would therefore be rejected, and the service would become `Failed`.
 
 ## Configuration loading
 
@@ -448,10 +480,9 @@ A file that cannot be read as UTF-8 text produces an I/O error. A syntactic or s
 | `[Service] Restart` | **Implemented** — `no` (default), `always` and `on-failure`. |
 | `[Service] RestartSec` | **Implemented** — delays restarts without blocking other services. |
 | `[Service] RestartLimit` | **Implemented** — limits consecutive restarts after unsuccessful exits; exhausting it makes the service `Failed`. |
+| `[Service] StartLimitInterval` | **Implemented** — the time for which each start attempt counts towards `StartLimitBurst`. |
+| `[Service] StartLimitBurst` | **Implemented** — limits all start attempts within `StartLimitInterval`; a rejected restart makes the service `Failed`. |
 
 ### Intentional future functionality
 
-The current implementation intentionally leaves these behaviors for future work:
-
-- `notify` readiness semantics; and
-- a restart time window.
+The current implementation intentionally leaves `notify` readiness semantics for future work.

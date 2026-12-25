@@ -31,7 +31,7 @@ Boot pipeline, wired together in `src/main.rs`:
 3. `process/reaper.rs` runs a thread that only wakes the event loop on `SIGCHLD`. Only the main thread may start and reap children: `Command::spawn` waits for its own child if `exec` fails, and panics if another thread has already reaped it. The event loop reaps every child, including adopted orphans, with `reap_child`. That records the exit in the registry while the child is still a zombie, so its PID cannot be reused before that. If the child is the main process of a service, `reap_child` also kills the service's process group at this point, because the group has the same ID. If other processes of the group are left, the registry keeps the exit until `take_finished_cleanups` finds them gone, so restarts and `OnFailure` always follow the cleanup.
 4. `event_loop.rs` owns everything else on the main thread. Each iteration reaps all exited children, handles their exits, runs due restarts, fires `OnFailure` for newly failed services, then calls `start_next_eligible` to advance startup by one step. Startup is therefore incremental and interleaved with child exits. Before every service start it reaps again, so nothing is started while an exited child is left. Orphans are only counted, and the number is reported at most once a minute.
 
-`ServiceRegistry` (`process/starter/mod.rs`) is the single store of runtime state: service states, PID-to-name mapping, restart counts, scheduled restarts, exits waiting for a process cleanup and pending failure transitions.
+`ServiceRegistry` (`process/starter/mod.rs`) is the single store of runtime state: service states, PID-to-name mapping, restart counts, start attempts, scheduled restarts, exits waiting for a process cleanup and pending failure transitions.
 
 Behavior that spans several modules:
 
@@ -41,6 +41,7 @@ Behavior that spans several modules:
 - A `simple` service is `Ready` as soon as it spawns. `Requires` checks `has_reached_ready`, so a dependency that has since exited still counts. `notify` services are marked `Failed` as unsupported.
 - `mark_failed` queues the transition that triggers `OnFailure`. A target starts only if it is still `Pending`. Normal startup skips services that are only `OnFailure` targets until a service naming them is `Failed` (`active_services`); `Requires`/`Wants` from an active service still start them, `After`/`Before` do not.
 - Restarts spawn directly from the event loop without going through the coordinator. Only unsuccessful exits count against `RestartLimit`, and a successful exit resets the count. A failed respawn marks the service `Failed` and is not retried.
+- The start limit (`StartLimitInterval`, `StartLimitBurst`) is independent of `RestartLimit`. Every start goes through `start_service_with_at` (`process/starter/mod.rs`), which counts the attempt or rejects it. A rejected start has the same consequences as a failed spawn.
 - Several `StartupCoordinator` methods (`start_services*`, the `prepare_*` variants) are not on the production path, which is `prepare` → `initialize_registry` → `start_next_eligible`.
 
 ## Constraints

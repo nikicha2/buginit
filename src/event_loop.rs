@@ -383,7 +383,7 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        ExecutionConfig, RestartPolicy, ServiceType, StartupConfig, SupervisionConfig,
+        ExecutionConfig, RestartPolicy, ServiceType, StartLimit, StartupConfig, SupervisionConfig,
     };
     use crate::process::ServiceState;
 
@@ -419,6 +419,7 @@ mod tests {
                 restart,
                 restart_delay,
                 restart_limit,
+                start_limit: None,
                 on_failure: vec![],
             },
         }
@@ -936,6 +937,204 @@ mod tests {
             assert_eq!(registry.restart_count("base"), restart_count);
             assert_eq!(registry.state("base"), Some(state));
         }
+    }
+
+    /// Allows `burst` start attempts within ten seconds.
+    fn with_start_limit(
+        mut service: crate::config::ServiceConfig,
+        burst: u16,
+    ) -> crate::config::ServiceConfig {
+        let interval = Duration::from_secs(10);
+        service.supervision.start_limit = Some(StartLimit { interval, burst });
+        service
+    }
+
+    /// Starts services on a simulated clock, which begins now and counts milliseconds. Each
+    /// entry of `exits` then ends the current run of a service: when, which service, and with
+    /// which wait status. Returns all starts and the registry at the time `end`.
+    fn simulate(
+        services: &[crate::config::ServiceConfig],
+        exits: &[(u64, &str, libc::c_int)],
+        end: u64,
+    ) -> (Vec<String>, ServiceRegistry) {
+        let (coordinator, mut registry) = prepare(services);
+        // Every run of a service has the same PID.
+        let pid = |name: &str| {
+            let position = services.iter().position(|service| service.name == name);
+            position.unwrap() as u32 + 1
+        };
+        let boot = Instant::now();
+        let now = Cell::new(boot);
+        let mut starts = Vec::new();
+        let mut spawn = |service: &crate::config::ServiceConfig, registry: &mut ServiceRegistry| {
+            let spawn = |service: &crate::config::ServiceConfig| {
+                let time = (now.get() - boot).as_millis();
+                starts.push(format!("{} at {time}", service.name));
+                Ok(pid(&service.name))
+            };
+            crate::process::start_service_with_at(service, registry, spawn, now.get())
+        };
+
+        while coordinator
+            .start_next_eligible_with_spawn(&mut registry, &mut spawn)
+            .unwrap()
+        {}
+
+        let exits = exits
+            .iter()
+            .map(|&(time, name, status)| (time, Some((name, status))));
+        for (time, exit) in exits.chain([(end, None)]) {
+            let time = boot + Duration::from_millis(time);
+            while let Some(due) = registry.next_scheduled_restart().filter(|due| *due <= time) {
+                now.set(due);
+                process_due_restarts(&coordinator, &mut registry, &mut spawn, due);
+            }
+
+            now.set(time);
+            if let Some((name, status)) = exit {
+                let exit = registry.handle_child_exit(pid(name) as libc::pid_t, status);
+                handle_exit_with_spawn_at(
+                    exit.unwrap(),
+                    &coordinator,
+                    &mut registry,
+                    &mut spawn,
+                    time,
+                );
+            }
+        }
+        (starts, registry)
+    }
+
+    #[test]
+    fn rapid_restarts_end_at_the_start_limit_whatever_the_exit_status() {
+        let base = service_with_restart("base", Some(RestartPolicy::Always));
+        let limited = [with_start_limit(base.clone(), 3)];
+        let unlimited = [base];
+
+        for status in [0, 1 << 8, libc::SIGSEGV] {
+            // The initial start counts as well. The third one is still allowed.
+            for (exits, state) in [(2, ServiceState::Ready), (3, ServiceState::Failed)] {
+                let exits = vec![(0, "base", status); exits];
+                let (starts, registry) = simulate(&limited, &exits, 0);
+                assert_eq!(starts.len(), 3);
+                assert_eq!(registry.state("base"), Some(state));
+            }
+
+            let (starts, _registry) = simulate(&unlimited, &[(0, "base", status); 1000], 0);
+            assert_eq!(starts.len(), 1001);
+        }
+    }
+
+    #[test]
+    fn starts_are_allowed_again_after_the_interval_unless_the_service_is_failed() {
+        let base = service_with_restart("base", Some(RestartPolicy::Always));
+        let base = [with_start_limit(base, 2)];
+
+        // At each exit, only one of the starts is less than ten seconds old.
+        let exits = [4_000, 10_000, 14_000].map(|time| (time, "base", 0));
+        let (starts, _registry) = simulate(&base, &exits, 14_000);
+        assert_eq!(
+            starts,
+            [
+                "base at 0",
+                "base at 4000",
+                "base at 10000",
+                "base at 14000"
+            ]
+        );
+
+        // Here, both are at the second exit. The service is not started again an hour later.
+        let exits = [4_000, 9_999].map(|time| (time, "base", 0));
+        let (starts, registry) = simulate(&base, &exits, 3_600_000);
+        assert_eq!(starts, ["base at 0", "base at 4000"]);
+        assert_eq!(registry.state("base"), Some(ServiceState::Failed));
+    }
+
+    #[test]
+    fn start_limit_is_checked_when_the_restart_delay_is_over() {
+        let delayed = |seconds| {
+            let delay = Some(Duration::from_secs(seconds));
+            let base = service_with_supervision("base", Some(RestartPolicy::Always), delay, None);
+            [with_start_limit(base, 2)]
+        };
+
+        // The first run ends at once, so the second one starts after four seconds.
+        for (second_exit, end, starts, state) in [
+            // The initial start still counts at the exit, but not when the restart is due.
+            (6_000, 10_000, 3, ServiceState::Ready),
+            // It still counts when the restart is due. Until then, the service waits.
+            (5_999, 9_998, 2, ServiceState::Restarting),
+            (5_999, 9_999, 2, ServiceState::Failed),
+        ] {
+            let exits = [(0, "base", 0), (second_exit, "base", 0)];
+            let (actual_starts, registry) = simulate(&delayed(4), &exits, end);
+            assert_eq!(actual_starts.len(), starts);
+            assert_eq!(registry.state("base"), Some(state));
+        }
+
+        // This delay alone keeps the starts within the limit, even if every run ends at once.
+        let exits: Vec<_> = (0..100).map(|run| (run * 5_000, "base", 0)).collect();
+        let (starts, _registry) = simulate(&delayed(5), &exits, 500_000);
+        assert_eq!(starts.len(), 101);
+    }
+
+    #[test]
+    fn restart_limit_and_start_limit_count_separately() {
+        let base = service_with_supervision("base", Some(RestartPolicy::Always), None, Some(2));
+
+        for (burst, exit_codes, state) in [
+            // RestartLimit counts consecutive failures, so the success resets its count.
+            (100, vec![1, 1, 0, 1, 1], ServiceState::Ready),
+            (100, vec![1, 1, 0, 1, 1, 1], ServiceState::Failed),
+            // The success does not reset the start attempts.
+            (5, vec![1, 1, 0, 1, 1], ServiceState::Failed),
+            // Here, RestartLimit is exceeded first.
+            (5, vec![1, 1, 1], ServiceState::Failed),
+        ] {
+            let exits: Vec<_> = exit_codes
+                .iter()
+                .map(|code| (0, "base", code << 8))
+                .collect();
+            let (_starts, registry) = simulate(&[with_start_limit(base.clone(), burst)], &exits, 0);
+            assert_eq!(
+                registry.state("base"),
+                Some(state),
+                "burst {burst}, exit codes {exit_codes:?}"
+            );
+        }
+
+        // RestartLimit has no time window, so the end of StartLimitInterval does not reset it.
+        let exits = [20_000, 40_000, 60_000].map(|time| (time, "base", 1 << 8));
+        let (_starts, registry) = simulate(&[with_start_limit(base, 1)], &exits, 60_000);
+        assert_eq!(registry.state("base"), Some(ServiceState::Failed));
+    }
+
+    #[test]
+    fn start_limits_are_independent_and_trigger_on_failure_once() {
+        let one = service_with_on_failure("one", &["recovery"], Some(RestartPolicy::Always), None);
+        let two = service_with_restart("two", Some(RestartPolicy::Always));
+        let services = [
+            with_start_limit(one, 2),
+            with_start_limit(two, 3),
+            service("recovery"),
+        ];
+
+        // Both services exit successfully twice. That is once too often for "one".
+        let exits = [(1, "one", 0), (2, "two", 0), (3, "one", 0), (4, "two", 0)];
+        let (starts, registry) = simulate(&services, &exits, 4);
+        assert_eq!(
+            starts,
+            [
+                "one at 0",
+                "two at 0",
+                "one at 1",
+                "two at 2",
+                "recovery at 3",
+                "two at 4"
+            ]
+        );
+        assert_eq!(registry.state("one"), Some(ServiceState::Failed));
+        assert_eq!(registry.state("two"), Some(ServiceState::Ready));
     }
 
     #[test]

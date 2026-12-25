@@ -123,6 +123,7 @@ mod tests {
                 restart: None,
                 restart_delay: None,
                 restart_limit: None,
+                start_limit: None,
                 on_failure: vec![],
             },
         }

@@ -85,6 +85,10 @@ def respawn_failed(service):
     return rf"failed to restart service '{service}'"
 
 
+def start_limit_reached(service):
+    return respawn_failed(service) + " .*: start limit reached"
+
+
 def on_failure_started(target, source):
     return rf"OnFailure target '{target}' started as a consequence of '{source}'"
 
@@ -116,11 +120,11 @@ def restarts_are(log, service, expected):
     )
 
 
-def limit_reached_after(log, service, exits):
-    positions = log.positions(limit_exhausted(service))
+def limit_reached_after(log, service, exits, limit=limit_exhausted):
+    positions = log.positions(limit(service))
     before = Log(log.text[: positions[0]]).exits(service) if positions else 0
     return (
-        f"{service} becomes Failed at its restart limit, after exit {exits}",
+        f"{service} becomes Failed at its limit, after exit {exits}",
         len(positions) == 1 and before == exits,
         f"limit reported {len(positions)} time(s), after exit {before}",
     )
@@ -423,6 +427,25 @@ def check_no_threads(log):
     )
 
 
+def check_start_limit(log):
+    for service, code, runs in (("succeeding", "0", 5), ("failing", "1", 3)):
+        yield outcomes_are(log, service, [code] * runs)
+        yield restarts_are(log, service, runs - 1)
+        yield limit_reached_after(log, service, runs, start_limit_reached)
+    failure = start_limit_reached("succeeding")
+    yield starts_only_after(log, "recovery", failure, "the start limit is reached")
+    yield triggered_once(log, "recovery", "succeeding")
+    yield outcomes_are(log, "recovery", ["0"])
+
+
+def check_start_limit_interval(log):
+    yield outcomes_are(log, "paced", ["0", "0", "0", "hold"])
+    yield restarts_are(log, "paced", 3)
+    # The log ends later than the interval of rapid, so it would show another start.
+    yield outcomes_are(log, "rapid", ["1", "1"])
+    yield limit_reached_after(log, "rapid", 2, start_limit_reached)
+
+
 # name: (behavior under test, last expected event, checks)
 SCENARIOS = {
     "01-restart-always": (
@@ -525,6 +548,16 @@ SCENARIOS = {
         "PID 1 stays alive even if it cannot start any thread",
         lambda log: log.count("failed to start"),
         check_no_threads,
+    ),
+    "19-start-limit": (
+        "The start limit ends restart loops, successful or not, and OnFailure follows",
+        lambda log: log.count(start_limit_reached("failing")) and log.exits("recovery"),
+        check_start_limit,
+    ),
+    "20-start-limit-interval": (
+        "Starts no longer count after StartLimitInterval, but Failed is final",
+        lambda log: "hold" in log.outcomes("paced"),
+        check_start_limit_interval,
     ),
 }
 

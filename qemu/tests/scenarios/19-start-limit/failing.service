@@ -1,0 +1,8 @@
+# Has its own start limit, and reaches it before RestartLimit, when a delayed restart is due.
+[Service]
+ExecStart=/bin/test-service failing 1
+Restart=on-failure
+RestartSec=300ms
+RestartLimit=10
+StartLimitInterval=1min
+StartLimitBurst=3

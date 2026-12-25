@@ -822,6 +822,7 @@ mod tests {
                 restart: Some(RestartPolicy::Always),
                 restart_delay: None,
                 restart_limit: None,
+                start_limit: None,
                 on_failure: vec![],
             },
         }

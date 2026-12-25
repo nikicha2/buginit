@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{
     ConfigError, EnvironmentFile, ExecutionConfig, RestartPolicy, ServiceConfig, ServiceType,
-    StartupConfig, SupervisionConfig,
+    StartLimit, StartupConfig, SupervisionConfig,
 };
 
 /// Parse the contents of one service unit file.
@@ -30,6 +30,8 @@ pub(crate) fn parse_service_config(
     let mut restart_delay_set = false;
     let mut restart_limit = None;
     let mut restart_limit_set = false;
+    let mut start_limit_interval = None;
+    let mut start_limit_burst = None;
 
     let mut program: Option<String> = None;
     let mut args = Vec::new();
@@ -268,6 +270,38 @@ pub(crate) fn parse_service_config(
                 })?;
                 restart_limit = Some(parsed);
             }
+            ("Service", "StartLimitInterval") => {
+                if start_limit_interval.is_some() {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "duplicate attribute [Service] StartLimitInterval",
+                    );
+                }
+                let parsed = parse_duration(value).map_err(|reason| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "line {line_number}: invalid value '{value}' for [Service] StartLimitInterval: {reason}"
+                    ),
+                })?;
+                start_limit_interval = Some(parsed);
+            }
+            ("Service", "StartLimitBurst") => {
+                if start_limit_burst.is_some() {
+                    return parse_error(
+                        path,
+                        line_number,
+                        "duplicate attribute [Service] StartLimitBurst",
+                    );
+                }
+                let parsed = value.parse::<u16>().map_err(|_| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "line {line_number}: invalid value '{value}' for [Service] StartLimitBurst (expected an integer from 1 to 65535)"
+                    ),
+                })?;
+                start_limit_burst = Some(parsed);
+            }
             (_, unsupported_key) => {
                 return parse_error(
                     path,
@@ -285,6 +319,19 @@ pub(crate) fn parse_service_config(
     let program = match program {
         Some(program) => program,
         None => return parse_error(path, 1, "missing required [Service] ExecStart attribute"),
+    };
+
+    let start_limit = match (start_limit_interval, start_limit_burst) {
+        (None, None) => None,
+        (Some(interval), Some(burst)) if !interval.is_zero() && burst > 0 => {
+            Some(StartLimit { interval, burst })
+        }
+        _ => {
+            return Err(ConfigError::Validation {
+                path: path.to_path_buf(),
+                message: "StartLimitInterval and StartLimitBurst must both be specified and greater than zero, or both be omitted".to_string(),
+            });
+        }
     };
 
     let config = ServiceConfig {
@@ -307,6 +354,7 @@ pub(crate) fn parse_service_config(
             restart,
             restart_delay,
             restart_limit,
+            start_limit,
             on_failure,
         },
     };
@@ -601,6 +649,7 @@ mod tests {
         assert_eq!(config.supervision.restart, None);
         assert_eq!(config.supervision.restart_delay, None);
         assert_eq!(config.supervision.restart_limit, None);
+        assert_eq!(config.supervision.start_limit, None);
         assert!(config.startup.requires.is_empty());
     }
 
@@ -624,6 +673,8 @@ EnvironmentFile=/etc/example/environment /etc/example/local
 Restart=on-failure
 RestartSec=5
 RestartLimit=3
+StartLimitInterval=1min
+StartLimitBurst=4
 "#,
         )
         .unwrap();
@@ -644,6 +695,13 @@ RestartLimit=3
             Some(Duration::from_secs(5))
         );
         assert_eq!(config.supervision.restart_limit, Some(3));
+        assert_eq!(
+            config.supervision.start_limit,
+            Some(StartLimit {
+                interval: Duration::from_secs(60),
+                burst: 4
+            })
+        );
         assert_eq!(config.supervision.on_failure, vec!["notify", "clean-up"]);
     }
 
@@ -731,6 +789,48 @@ ExecStart=/bin/tool escaped\ arg "say \"hello\"" "back\\slash"
             "[Service]\nExecStart=/bin/true\nRestart=no\nRestartLimit=1\n",
         ] {
             assert!(parse_service_config(Path::new("worker.service"), contents).is_err());
+        }
+    }
+
+    #[test]
+    fn start_limit_needs_both_settings_but_no_restart_policy() {
+        let parse_settings = |settings: &str| {
+            let contents = format!("[Service]\nExecStart=/bin/true\n{settings}\n");
+            parse("worker.service", &contents)
+        };
+        assert!(parse_settings("StartLimitInterval=250ms\nStartLimitBurst=65535").is_ok());
+
+        let incomplete_or_zero = "Configuration validation error in worker.service: StartLimitInterval and StartLimitBurst must both be specified and greater than zero, or both be omitted";
+        for (settings, expected) in [
+            ("StartLimitInterval=10s", incomplete_or_zero),
+            ("StartLimitBurst=1", incomplete_or_zero),
+            (
+                "StartLimitInterval=0\nStartLimitBurst=1",
+                incomplete_or_zero,
+            ),
+            (
+                "StartLimitInterval=10s\nStartLimitBurst=0",
+                incomplete_or_zero,
+            ),
+            (
+                "StartLimitInterval=soon\nStartLimitBurst=1",
+                "line 3: invalid value 'soon' for [Service] StartLimitInterval",
+            ),
+            (
+                "StartLimitInterval=10s\nStartLimitBurst=65536",
+                "line 4: invalid value '65536' for [Service] StartLimitBurst",
+            ),
+            (
+                "StartLimitInterval=1s\nStartLimitInterval=1s\nStartLimitBurst=1",
+                "line 4: duplicate attribute [Service] StartLimitInterval",
+            ),
+            (
+                "StartLimitInterval=1s\nStartLimitBurst=1\nStartLimitBurst=1",
+                "line 5: duplicate attribute [Service] StartLimitBurst",
+            ),
+        ] {
+            let error = parse_settings(settings).unwrap_err().to_string();
+            assert!(error.contains(expected), "{settings}: {error}");
         }
     }
 

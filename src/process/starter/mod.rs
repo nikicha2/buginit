@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use crate::config::ServiceConfig;
+use crate::config::{ServiceConfig, StartLimit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessExit {
@@ -58,6 +58,8 @@ pub(crate) struct ServiceRegistry {
     reached_ready: HashSet<String>,
     restart_counts: HashMap<String, usize>,
     scheduled_restarts: HashMap<String, ScheduledRestart>,
+    /// Times of the start attempts that count for the start limit of a service.
+    start_attempts: HashMap<String, Vec<Instant>>,
     /// Services whose main process has exited, but not all other processes of their
     /// process group. Each entry has the ID of the group, which was the main PID.
     cleanups: Vec<(libc::pid_t, (String, ProcessExit))>,
@@ -131,6 +133,22 @@ impl ServiceRegistry {
 
     pub(crate) fn reset_restart_count(&mut self, service_name: &str) {
         self.restart_counts.insert(service_name.to_string(), 0);
+    }
+
+    /// Counts a start attempt if the start limit of the service allows another one now.
+    /// Returns whether it is allowed.
+    fn count_start_attempt(&mut self, service_name: &str, limit: StartLimit, now: Instant) -> bool {
+        let attempts = self
+            .start_attempts
+            .entry(service_name.to_string())
+            .or_default();
+        attempts.retain(|attempt| now.saturating_duration_since(*attempt) < limit.interval);
+
+        let allowed = attempts.len() < usize::from(limit.burst);
+        if allowed {
+            attempts.push(now);
+        }
+        allowed
     }
 
     pub(crate) fn schedule_restart(
@@ -250,11 +268,35 @@ pub(crate) fn initialize_pending_services(services: &[ServiceConfig]) -> Service
 pub(crate) fn start_service_with<F>(
     service: &ServiceConfig,
     registry: &mut ServiceRegistry,
-    mut spawn: F,
+    spawn: F,
 ) -> std::io::Result<u32>
 where
     F: FnMut(&ServiceConfig) -> std::io::Result<u32>,
 {
+    start_service_with_at(service, registry, spawn, Instant::now())
+}
+
+/// Every start of a service goes through this function, so its start limit is applied here.
+pub(crate) fn start_service_with_at<F>(
+    service: &ServiceConfig,
+    registry: &mut ServiceRegistry,
+    mut spawn: F,
+    now: Instant,
+) -> std::io::Result<u32>
+where
+    F: FnMut(&ServiceConfig) -> std::io::Result<u32>,
+{
+    if let Some(limit) = service.supervision.start_limit
+        && !registry.count_start_attempt(&service.name, limit, now)
+    {
+        // The same consequences as if the process could not be spawned.
+        registry.mark_failed(&service.name);
+        return Err(std::io::Error::other(format!(
+            "start limit reached (StartLimitBurst={}, StartLimitInterval={:?})",
+            limit.burst, limit.interval
+        )));
+    }
+
     registry
         .states
         .insert(service.name.clone(), ServiceState::Starting);
@@ -293,6 +335,8 @@ pub(crate) fn start_service(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::config::{ExecutionConfig, ServiceType, StartupConfig, SupervisionConfig};
 
     use super::*;
@@ -318,6 +362,7 @@ mod tests {
                 restart: None,
                 restart_delay: None,
                 restart_limit: None,
+                start_limit: None,
                 on_failure: vec![],
             },
         }
@@ -361,6 +406,46 @@ mod tests {
             start_service_with(&service, &mut registry, |_service| Ok(u32::MAX)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(registry.states()["worker"], ServiceState::Failed);
+    }
+
+    #[test]
+    fn start_attempts_count_until_the_interval_has_passed_even_if_they_fail() {
+        let mut service = service("worker");
+        service.supervision.start_limit = Some(StartLimit {
+            interval: Duration::from_millis(500),
+            burst: 2,
+        });
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+        let first = Instant::now();
+
+        // (milliseconds after the first attempt, whether the limit allows this one)
+        for (elapsed, allowed) in [
+            (0, true),
+            (200, true),
+            (499, false),
+            (500, true),
+            // Now the attempts after 200 and 500 ms count, but not the rejected one.
+            (699, false),
+            (700, true),
+        ] {
+            let error = start_service_with_at(
+                &service,
+                &mut registry,
+                |_service| Err(std::io::Error::other("spawn failed")),
+                first + Duration::from_millis(elapsed),
+            )
+            .unwrap_err();
+
+            let expected = if allowed {
+                "spawn failed"
+            } else {
+                "start limit reached (StartLimitBurst=2, StartLimitInterval=500ms)"
+            };
+            assert_eq!(error.to_string(), expected, "after {elapsed} ms");
+        }
+
+        // Older attempts are forgotten, so that endless restarts do not take more and more memory.
+        assert_eq!(registry.start_attempts["worker"].len(), 2);
     }
 
     #[test]
