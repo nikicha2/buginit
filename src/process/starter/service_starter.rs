@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -9,6 +10,19 @@ use crate::process::environment::{EnvironmentFileError, load_environment_file};
 fn try_command_for_service(service: &ServiceConfig) -> io::Result<Command> {
     let mut command = Command::new(&service.execution.program);
     command.args(&service.execution.args);
+
+    // Each run of a service gets its own session and thereby its own process group. The ID
+    // of both is the PID of this process. Buginit cleans up the group when this process has
+    // exited. `process_group` would not be enough: programs like `getty` need a session, and
+    // the leader of a process group cannot start one.
+    //
+    // This closure runs between `fork` and `exec`, where `setsid` is allowed.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
 
     if let Some(working_directory) = &service.execution.working_directory {
         command.current_dir(working_directory);
@@ -145,6 +159,19 @@ mod tests {
 
     fn environment_file(path: std::path::PathBuf, optional: bool) -> EnvironmentFile {
         EnvironmentFile { path, optional }
+    }
+
+    #[test]
+    fn service_process_leads_its_own_session_and_process_group() {
+        let mut service = service(vec![]);
+        service.execution.args = vec!["-c".to_string(), "exit 0".to_string()];
+
+        let pid = start_service(&service).unwrap() as libc::pid_t;
+        // Even if it has already exited, it keeps both until it is reaped.
+        let (session, process_group) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+
+        assert_eq!((session, process_group), (pid, pid));
     }
 
     #[test]

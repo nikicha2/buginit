@@ -58,6 +58,9 @@ pub(crate) struct ServiceRegistry {
     reached_ready: HashSet<String>,
     restart_counts: HashMap<String, usize>,
     scheduled_restarts: HashMap<String, ScheduledRestart>,
+    /// Services whose main process has exited, but not all other processes of their
+    /// process group. Each entry has the ID of the group, which was the main PID.
+    cleanups: Vec<(libc::pid_t, (String, ProcessExit))>,
     failed_transitions: HashSet<String>,
     on_failure_triggered: HashSet<String>,
 }
@@ -201,6 +204,25 @@ impl ServiceRegistry {
         }
 
         Some((service_name, process_exit))
+    }
+
+    /// Holds back the exit of a service until its process group is empty.
+    pub(crate) fn wait_for_cleanup(
+        &mut self,
+        process_group: libc::pid_t,
+        exit: (String, ProcessExit),
+    ) {
+        self.cleanups.push((process_group, exit));
+    }
+
+    /// Returns the exits that were held back and whose process group is empty now.
+    pub(crate) fn take_finished_cleanups(
+        &mut self,
+        is_empty: impl Fn(libc::pid_t) -> bool,
+    ) -> Vec<(libc::pid_t, (String, ProcessExit))> {
+        self.cleanups
+            .extract_if(.., |(process_group, _exit)| is_empty(*process_group))
+            .collect()
     }
 
     pub(crate) fn take_failed_transitions(&mut self) -> Vec<String> {
@@ -404,6 +426,28 @@ mod tests {
 
         assert_eq!(registry.handle_child_exit(9999, 0), None);
         assert_eq!(registry.states()["worker"], ServiceState::Starting);
+    }
+
+    #[test]
+    fn exits_are_held_back_until_their_process_group_is_empty() {
+        let mut registry = ServiceRegistry::default();
+        let [first, second, third] =
+            [10, 20, 30].map(|group| (group, (format!("base-{group}"), ProcessExit::Normal(1))));
+        for (process_group, exit) in [&first, &second, &third] {
+            registry.wait_for_cleanup(*process_group, exit.clone());
+        }
+
+        assert_eq!(registry.take_finished_cleanups(|_group| false), []);
+        assert_eq!(
+            registry.take_finished_cleanups(|group| group == 20),
+            [second]
+        );
+        assert_eq!(registry.take_finished_cleanups(|group| group == 20), []);
+        assert_eq!(
+            registry.take_finished_cleanups(|_group| true),
+            [first, third]
+        );
+        assert_eq!(registry.take_finished_cleanups(|_group| true), []);
     }
 
     #[test]

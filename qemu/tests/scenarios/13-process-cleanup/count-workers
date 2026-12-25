@@ -1,0 +1,8 @@
+#!/bin/sh
+# count-workers SERVICE: prints how many workers of all runs of SERVICE still exist.
+
+count=0
+for pid in $(/bin/busybox cat /run/test-service/"$1".workers.* 2> /dev/null); do
+    kill -0 "$pid" 2> /dev/null && count=$((count + 1))
+done
+echo "$count"

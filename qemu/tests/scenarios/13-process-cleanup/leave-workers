@@ -1,0 +1,15 @@
+#!/bin/sh
+# leave-workers SERVICE OUTCOME...: a service that does not end its workers. Each run
+# looks for workers of the earlier ones, starts three itself, and goes on as test-service.
+
+echo "TEST $1 finds $(/bin/count-workers "$1") workers"
+
+# sh needs /dev/null for background processes.
+[ -c /dev/null ] || /bin/busybox mount -t devtmpfs devtmpfs /dev
+workers=/run/test-service/$1.workers.$$
+/bin/worker "$workers" parent &
+/bin/worker "$workers" &
+until [ -e "$workers" ] && [ "$(/bin/busybox wc -l < "$workers")" = 3 ]; do
+    /bin/busybox usleep 10000
+done
+exec /bin/test-service "$@"

@@ -2,7 +2,8 @@
 # The first run starts 300 processes, which exit before it does. They remain zombies,
 # because sleep replaces this shell and does not wait for them. When it ends, Buginit
 # adopts all of them together. The second run looks for them, like a service that checks
-# its PID files.
+# its PID files. They are not in the process group of the service, whose cleanup would
+# otherwise delay the restart as well.
 
 cd /run/test-service
 if [ ! -e pids ]; then
@@ -11,7 +12,7 @@ if [ ! -e pids ]; then
     i=0
     while [ "$i" -lt 300 ]; do
         # They must outlive this loop, because sh waits for those that exit earlier.
-        /bin/busybox sleep 2 &
+        /bin/busybox setsid /bin/busybox sleep 2 &
         echo "$!"
         i=$((i + 1))
     done > pids

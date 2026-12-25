@@ -187,7 +187,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 - **Default:** No default. This attribute is required for every service.
 - **Validation:** It may be specified only once. The executable cannot be empty or contain a NUL character. Unterminated quotes are rejected.
-- **Implementation status:** **Implemented.** The executable and argument vector are passed to the process starter, which uses `Command::new(...).args(...)` to spawn the process.
+- **Implementation status:** **Implemented.** The executable and argument vector are passed to the process starter, which uses `Command::new(...).args(...)` to spawn the process. It must run in the foreground, because the service ends with it (see [Process cleanup](#process-cleanup)).
 
 ### `[Service] WorkingDirectory`
 
@@ -290,7 +290,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 - **Default:** `no`. Omitting `Restart` is the same as `Restart=no`.
 - **Validation:** Any other value is rejected. It may be specified only once. `RestartSec` and `RestartLimit` are rejected unless `Restart` is `always` or `on-failure`.
-- **Implementation status:** **Implemented.** A service that is not restarted stays `Exited`, even after an unsuccessful exit, unless its `RestartLimit` is exhausted. `Restart` reacts only to process exits: if the process cannot be spawned, at the initial start or during a restart, the service becomes `Failed` and is not retried.
+- **Implementation status:** **Implemented.** A service that is not restarted stays `Exited`, even after an unsuccessful exit, unless its `RestartLimit` is exhausted. Before a restart, Buginit kills what the previous run has left behind (see [Process cleanup](#process-cleanup)). `Restart` reacts only to process exits: if the process cannot be spawned, at the initial start or during a restart, the service becomes `Failed` and is not retried.
 
 ### `[Service] RestartSec`
 
@@ -307,7 +307,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 - **Default:** The service is restarted immediately. `RestartSec=0` has the same effect.
 - **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected, as are values too large for a restart time to be calculated (about 292 billion years). It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
-- **Implementation status:** **Implemented.** The delay starts when Buginit handles the process exit and is the same for every restart. It does not apply to the initial start. The service is `Restarting` during the delay. The delay does not block Buginit: other services keep starting, exiting and restarting, including services ordered `After` the delayed one.
+- **Implementation status:** **Implemented.** The delay starts when Buginit handles the process exit, after the [process cleanup](#process-cleanup), and is the same for every restart. It does not apply to the initial start. The service is `Restarting` during the delay. The delay does not block Buginit: other services keep starting, exiting and restarting, including services ordered `After` the delayed one.
 
   This service is restarted two seconds after each exit:
 
@@ -339,6 +339,23 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   Restart=on-failure
   RestartLimit=3
   ```
+
+## Process cleanup
+
+The process started from `ExecStart` is the main process of the service. When it exits, successfully or not, Buginit kills everything that is left in the process group of the service. This also applies to services without `Restart`, and approximates systemd's default `KillMode=control-group`:
+
+- Every run of a service gets its own session and process group. The processes it starts belong to the same group, unless they leave it. A service that signals its whole group, for example with `kill 0`, does not reach other services.
+- Buginit sends `SIGKILL` to the group. Processes cannot catch this signal, so they have no chance to finish their work. If they need one, the main process has to stop them and wait for them before it exits.
+- Buginit handles the exit only when these processes are gone. The service is not restarted before that, and it neither becomes `Failed` nor starts its `OnFailure` targets. Usually this takes only a moment. A process that is blocked in the kernel, for example by an unreachable network file system, can take longer, and delays its own service until then. Other services are not affected.
+
+A program that moves itself to the background therefore ends its service. Use its foreground option instead. Do not put `setsid` in front of the program in `ExecStart` either: it would run the program in the background, and the service has a session of its own anyway.
+
+Processes that have moved to another session or process group before the main process exits are not killed, and can still be running when the service is restarted. Examples are programs started with `setsid` and background jobs of a shell with job control (`set -m`). If such a process has children in the group of the service, these are killed, but Buginit does not wait until they are gone. Do not rely on this to keep a daemon running: many daemons leave the group only after their first process has exited, and may be killed before that.
+
+The session has two more effects:
+
+- If a service opens a terminal such as `/dev/ttyS0` for reading, this usually becomes the controlling terminal of its session. When the main process exits, the kernel hangs up the terminal, and other services that have it open get errors until they open it again. This does not affect `/dev/console`.
+- If the kernel groups processes by session for scheduling (`/proc/sys/kernel/sched_autogroup_enabled` is `1`), `nice` in `ExecStart` has no effect on how the CPU is shared with other services.
 
 ## Runtime configuration example
 

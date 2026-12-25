@@ -85,7 +85,7 @@ To exit QEMU, press `Ctrl+A`, then `X`.
 
 ### Supervision Tests
 
-Run the automated scenarios for `Restart`, `RestartSec`, `RestartLimit`, `OnFailure` and the reaping of child processes:
+Run the automated scenarios for `Restart`, `RestartSec`, `RestartLimit`, `OnFailure`, the reaping of child processes and the cleanup of what a service leaves behind:
 
 ```bash
 make test-qemu                    # all scenarios

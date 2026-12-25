@@ -1,0 +1,7 @@
+[Unit]
+OnFailure=recovery
+
+[Service]
+ExecStart=/bin/leave-workers failing 1
+Restart=on-failure
+RestartLimit=2

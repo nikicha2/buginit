@@ -1,0 +1,19 @@
+#!/bin/sh
+# Adds a process to the PID namespace of "slow". Its parent is outside and is stopped for
+# two seconds, so nobody reaps the process before that.
+
+cd /run/test-service
+# sh needs /dev/null for background processes.
+[ -c /dev/null ] || /bin/busybox mount -t devtmpfs devtmpfs /dev
+until [ -s namespace ]; do /bin/busybox usleep 10000; done
+read -r pid < namespace
+/bin/busybox nsenter -t "$pid" -p /bin/busybox sleep 86400 &
+until /bin/busybox pgrep -P "$!" > /dev/null; do /bin/busybox usleep 10000; done
+kill -STOP "$!"
+echo > joined
+
+/bin/busybox sleep 2
+read -r uptime _ < /proc/uptime
+echo "TEST uptime=$uptime the cleanup can finish"
+kill -CONT "$!"
+exec /bin/busybox sleep 86400

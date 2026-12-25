@@ -1,7 +1,2 @@
-[Unit]
-OnFailure=successor
-
 [Service]
 ExecStart=/bin/block-buginit
-Restart=on-failure
-RestartLimit=0

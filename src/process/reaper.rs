@@ -48,12 +48,79 @@ pub(crate) fn start_child_watcher() -> io::Result<(Receiver<()>, SignalsHandle, 
 /// Records the exit of one child in the registry, then reaps the child. Returns
 /// `None` if no child has exited.
 ///
+/// If a service has left other processes behind, they are killed, and the registry keeps its
+/// exit until `take_finished_cleanups` finds them gone. Restarts and `OnFailure` therefore
+/// always follow the cleanup. In this case, the next child follows at once.
+///
 /// Only the thread that starts services may call this.
 pub(crate) fn reap_child(registry: &mut ServiceRegistry) -> io::Result<Option<ExitedChild>> {
-    reap(libc::P_ALL, 0, |pid, status| ExitedChild {
-        pid,
-        service: registry.handle_child_exit(pid, status),
-    })
+    reap_child_with(libc::P_ALL, 0, registry, kill_process_group)
+}
+
+/// Like `reap_child`, but `id_type` and `id` select the children to reap, as for `waitid`,
+/// and `kill` receives the ID of each process group to kill.
+pub(crate) fn reap_child_with(
+    id_type: libc::idtype_t,
+    id: libc::id_t,
+    registry: &mut ServiceRegistry,
+    mut kill: impl FnMut(libc::pid_t),
+) -> io::Result<Option<ExitedChild>> {
+    while let Some(child) = reap(id_type, id, |pid, status| {
+        let service = registry.handle_child_exit(pid, status);
+        if service.is_some() {
+            // This must happen while the child is a zombie. Later, another process group
+            // could have the same ID.
+            kill(pid);
+        }
+        ExitedChild { pid, service }
+    })? {
+        match child.service {
+            Some(exit) if has_child_in(child.pid) => registry.wait_for_cleanup(child.pid, exit),
+            _ => return Ok(Some(child)),
+        }
+    }
+
+    Ok(None)
+}
+
+/// Returns the PID, name and exit of each service that `reap_child` has held back, and whose
+/// other processes are gone now.
+pub(crate) fn take_finished_cleanups(
+    registry: &mut ServiceRegistry,
+) -> Vec<(libc::pid_t, (String, ProcessExit))> {
+    registry.take_finished_cleanups(|process_group| !has_child_in(process_group))
+}
+
+/// Kills all processes in the group. They may still take a moment to end.
+///
+/// One signal is enough: it reaches all of them at the same time, and a process that has
+/// received it cannot start new ones any more.
+pub(crate) fn kill_process_group(process_group: libc::pid_t) {
+    // 0 and -1 would address Buginit's own group and all processes of the system.
+    if process_group > 1 {
+        // An error only means that the group is empty.
+        unsafe { libc::kill(-process_group, libc::SIGKILL) };
+    }
+}
+
+/// Whether Buginit has a child in this process group, running or exited.
+///
+/// When a process ends, Buginit adopts its children, so none is overlooked while others are
+/// still ending. `kill` with signal 0 would also find exited processes whose parent has
+/// left the group. Buginit cannot reap those, and might wait for them forever.
+fn has_child_in(process_group: libc::pid_t) -> bool {
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+
+    // It fails with `ECHILD` if there is none.
+    unsafe {
+        libc::waitid(
+            libc::P_PGID,
+            process_group as libc::id_t,
+            &mut info,
+            options,
+        ) == 0
+    }
 }
 
 /// Passes the PID and wait status of one exited child to `record`, then reaps the
@@ -94,6 +161,14 @@ fn reap<T>(
     unsafe { libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) };
 
     Ok(Some(recorded))
+}
+
+/// Lets the test process adopt orphans like PID 1, so that it can reap what a service
+/// leaves behind.
+#[cfg(test)]
+pub(crate) fn adopt_orphans() {
+    let result = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
 }
 
 #[cfg(test)]
@@ -184,6 +259,113 @@ mod tests {
         assert_eq!(recorded.unwrap(), None);
         // This closes stdin, so that the shell exits.
         child.wait().expect("the child must not have been reaped");
+    }
+
+    #[test]
+    fn exit_of_a_service_is_held_back_until_its_other_processes_are_gone() {
+        adopt_orphans();
+        let mut other_service = shell("read line")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        for (last_command, expected_exit) in [
+            ("exit 0", ProcessExit::Normal(0)),
+            ("exit 1", ProcessExit::Normal(1)),
+            ("kill -KILL $$", ProcessExit::Signaled(libc::SIGKILL)),
+        ] {
+            // It leaves a child behind, and another one with children of its own. They ignore
+            // SIGTERM and read from a pipe that is closed when this test ends, even if it fails.
+            let script =
+                format!("trap '' TERM; exec 3<&0; cat <&3 & (cat <&3 & cat <&3) & {last_command}");
+            let mut service = shell(&script)
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let process_group = service.id() as libc::pid_t;
+            let mut registry = ServiceRegistry::default();
+            registry.associate_pid(process_group, "base".to_string());
+            wait_for_exit(&service);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut reaped_before = 0;
+            let mut finished = Vec::new();
+            while finished.is_empty() {
+                assert!(Instant::now() < deadline, "the cleanup does not end");
+                thread::sleep(Duration::from_millis(1));
+                let group = service.id();
+                while let Some(child) =
+                    reap_child_with(libc::P_PGID, group, &mut registry, kill_process_group).unwrap()
+                {
+                    assert_eq!(child.service, None, "the exit was not held back");
+                    reaped_before += 1;
+                }
+                finished = take_finished_cleanups(&mut registry);
+            }
+
+            let exit = ("base".to_string(), expected_exit);
+            assert_eq!(finished, [(process_group, exit)]);
+            assert!(reaped_before >= 2, "only {reaped_before} were left behind");
+            // Signal 0 only checks whether the group has members, dead or alive.
+            let group_exists = unsafe { libc::kill(-process_group, 0) } == 0;
+            assert!(!group_exists, "the service still has processes");
+            service
+                .wait()
+                .expect_err("the service must have been reaped");
+        }
+
+        let running = other_service.try_wait().unwrap().is_none();
+        assert!(running, "the cleanup must not reach other services");
+        other_service.wait().unwrap();
+    }
+
+    #[test]
+    fn only_process_groups_of_services_are_killed_and_never_after_their_leader_is_reaped() {
+        let service = shell("exit 0").process_group(0).spawn().unwrap();
+        let service_pid = service.id() as libc::pid_t;
+        let orphan = shell("exit 0").process_group(0).spawn().unwrap();
+        let mut registry = ServiceRegistry::default();
+        registry.associate_pid(service_pid, "base".to_string());
+
+        let mut killed = Vec::new();
+        for mut child in [service, orphan] {
+            wait_for_exit(&child);
+            reap_child_with(libc::P_PID, child.id(), &mut registry, |process_group| {
+                // While the leader exists, no other group can have this ID. Signal 0 only
+                // checks whether it does.
+                let leader_exists = unsafe { libc::kill(process_group, 0) } == 0;
+                killed.push((process_group, leader_exists));
+            })
+            .unwrap();
+            child.wait().expect_err("the child must have been reaped");
+        }
+
+        assert_eq!(killed, [(service_pid, true)]);
+    }
+
+    #[test]
+    fn exit_of_a_service_without_other_processes_is_returned_at_once() {
+        // The second one is not even in a process group of its own.
+        let alone_in_its_group = shell("exit 3").process_group(0).spawn().unwrap();
+        let without_group = shell("exit 3").spawn().unwrap();
+
+        for mut service in [alone_in_its_group, without_group] {
+            let mut registry = ServiceRegistry::default();
+            registry.associate_pid(service.id() as libc::pid_t, "base".to_string());
+            wait_for_exit(&service);
+
+            let child =
+                reap_child_with(libc::P_PID, service.id(), &mut registry, kill_process_group);
+
+            let child = child.unwrap().expect("there is nothing to wait for");
+            let exit = ("base".to_string(), ProcessExit::Normal(3));
+            assert_eq!(child.service, Some(exit));
+            service
+                .wait()
+                .expect_err("the service must have been reaped");
+        }
     }
 
     #[test]

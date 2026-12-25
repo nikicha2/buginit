@@ -1,0 +1,2 @@
+[Service]
+ExecStart=/bin/leave-workers once 0

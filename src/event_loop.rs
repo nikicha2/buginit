@@ -235,7 +235,8 @@ struct ExitedChildren {
     orphans: usize,
 }
 
-/// Reaps all children that have exited and adds them to `exited`.
+/// Reaps all children that have exited and adds them to `exited`. A service that has left
+/// other processes behind is added by the call that finds them gone.
 fn reap_children<R>(reap: &mut R, registry: &mut ServiceRegistry, exited: &mut ExitedChildren)
 where
     R: FnMut(&mut ServiceRegistry) -> std::io::Result<Option<ExitedChild>>,
@@ -246,13 +247,18 @@ where
                 Some(exit) => exited.services.push((pid, exit)),
                 None => exited.orphans += 1,
             },
-            Ok(None) => return,
+            Ok(None) => break,
             Err(error) => {
                 eprintln!("Reaper error: {error}");
-                return;
+                break;
             }
         }
     }
+
+    // This also follows a stream of orphans, so that it cannot hold up these services.
+    exited
+        .services
+        .extend(crate::process::take_finished_cleanups(registry));
 }
 
 /// Returns how many orphans to report now, or `None` if there are none or the last message
@@ -370,6 +376,7 @@ pub(crate) fn run(
 mod tests {
     use std::{
         cell::{Cell, RefCell},
+        os::fd::AsRawFd,
         rc::Rc,
     };
 
@@ -1821,9 +1828,86 @@ mod tests {
     }
 
     #[test]
+    fn restarts_and_on_failure_targets_wait_for_the_process_cleanup() {
+        let mut failing = service_with_on_failure(
+            "failing",
+            &["recovery"],
+            Some(RestartPolicy::OnFailure),
+            Some(2),
+        );
+        // Every run leaves a process behind that reads from this pipe. So all of them end with
+        // this test, even if it fails.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let pipe = format!("/proc/{}/fd/{}", std::process::id(), reader.as_raw_fd());
+        failing.execution.program = "/bin/sh".to_string();
+        failing.execution.args = vec!["-c".to_string(), format!("cat {pipe} & exit 1")];
+        let mut recovery = service("recovery");
+        recovery.execution.program = "/bin/sh".to_string();
+        recovery.execution.args = vec!["-c".to_string(), "exit 0".to_string()];
+        let (coordinator, mut registry) = prepare(&[failing, recovery]);
+        crate::process::adopt_orphans();
+
+        let process_groups = RefCell::new(Vec::new());
+        let started = RefCell::new(Vec::new());
+        let mut startup_active = true;
+        let mut exited = ExitedChildren::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while registry.state("recovery") == Some(ServiceState::Pending) {
+            assert!(Instant::now() < deadline, "started: {started:?}");
+            run_pass(
+                &mut |registry| {
+                    // Other tests have children as well, so this only reaps its own ones.
+                    for &group in process_groups.borrow().iter() {
+                        let child = crate::process::reap_child_with(
+                            libc::P_PGID,
+                            group,
+                            registry,
+                            crate::process::kill_process_group,
+                        )?;
+                        if child.is_some() {
+                            return Ok(child);
+                        }
+                    }
+                    Ok(None)
+                },
+                &mut exited,
+                &coordinator,
+                &mut registry,
+                &mut startup_active,
+                &mut |service, registry| {
+                    for &group in process_groups.borrow().iter() {
+                        // Signal 0 only checks whether the group has members, dead or alive.
+                        let exists = unsafe { libc::kill(-(group as libc::pid_t), 0) } == 0;
+                        assert!(!exists, "an earlier run still has processes");
+                    }
+                    let pid = crate::process::start_service(service, registry)?;
+                    process_groups.borrow_mut().push(pid);
+                    started.borrow_mut().push(service.name.clone());
+                    Ok(pid)
+                },
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            started.into_inner(),
+            ["failing", "failing", "failing", "recovery"]
+        );
+        let recovery_pid = *process_groups.borrow().last().unwrap() as libc::pid_t;
+        unsafe { libc::waitpid(recovery_pid, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
     fn endless_stream_of_orphans_does_not_block_the_event_loop() {
         let mut reaped = 0;
         let mut exited = ExitedChildren::default();
+        let mut registry = ServiceRegistry::default();
+        // The cleanup of this service is finished, because no process group has this ID.
+        let service = (
+            libc::pid_t::MAX,
+            ("base".to_string(), ProcessExit::Normal(1)),
+        );
+        registry.wait_for_cleanup(service.0, service.1.clone());
 
         reap_children(
             &mut |_registry| {
@@ -1834,11 +1918,12 @@ mod tests {
                     service: None,
                 }))
             },
-            &mut ServiceRegistry::default(),
+            &mut registry,
             &mut exited,
         );
 
         assert_eq!(exited.orphans, MAX_PROCESSES);
+        assert_eq!(exited.services, [service]);
     }
 
     #[test]
@@ -1866,8 +1951,7 @@ mod tests {
     fn repeated_restarts_with_a_failing_exec_are_all_reported() {
         let mut broken =
             service_with_on_failure("broken", &["recovery"], Some(RestartPolicy::Always), None);
-        // With PATH set and no slash in the program name, `Command::spawn` has to reap
-        // the child itself after the failed exec.
+        // `Command::spawn` has to reap the child itself after the failed exec.
         broken.execution.program = "definitely-not-a-real-program".to_string();
         broken.execution.environment = vec!["PATH=/definitely/not/a/directory".to_string()];
         // As in production, the watcher runs meanwhile. That it leaves children alone is

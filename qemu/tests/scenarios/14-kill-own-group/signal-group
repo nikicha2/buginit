@@ -1,0 +1,16 @@
+#!/bin/sh
+# The first two runs send a signal to their whole process group.
+
+cd /run/test-service
+until [ -e bystander-1 ] && [ -e bystander-2 ] && [ -e bystander-3 ]; do
+    /bin/busybox usleep 10000
+done
+
+for signal in TERM KILL; do
+    if [ ! -e "$signal" ]; then
+        echo > "$signal"
+        kill -"$signal" 0
+    fi
+done
+echo "TEST the last run has started"
+exec /bin/busybox sleep 86400

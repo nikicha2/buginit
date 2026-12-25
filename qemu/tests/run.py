@@ -248,8 +248,7 @@ def check_limit_and_on_failure(log):
 
 
 def check_failed_exec(log):
-    # Rust starts these programs through fork and exec, because PATH is set and their
-    # names contain no slash. It then waits for the child itself if exec fails.
+    # Rust waits for the child itself if exec fails, so Buginit must not reap it.
     for name, failed in (("missing", spawn_failed), ("moved", respawn_failed)):
         reports = [log.count(failed(f"{name}-{i}")) for i in range(1, 41)]
         yield (
@@ -305,6 +304,67 @@ def check_many_exits(log):
         "they are reported in one message, and later orphans do not get one each",
         reported == ["300"],
         f"{len(reported)} messages: {' '.join(reported)}",
+    )
+
+
+def check_process_cleanup(log):
+    for service, outcomes in (("succeeding", "0 0 hold"), ("failing", "1 1 1")):
+        yield outcomes_are(log, service, outcomes.split())
+        found = re.findall(rf"TEST {service} finds (\d+) workers", log.text)
+        yield (
+            f"no run of {service} finds workers of an earlier one",
+            found == ["0"] * 3,
+            f"workers found by each run: {' '.join(found)}",
+        )
+    yield triggered_once(log, "recovery", "failing")
+    left = re.findall(r"TEST workers left: (.*)", log.text)
+    yield (
+        "in the end, only the running service has workers",
+        left == ["failing 0, once 0, succeeding 3"],
+        " ".join(left) or "nothing reported",
+    )
+    yield outcomes_are(log, "escaping", ["1", "hold"])
+
+
+def check_kill_own_group(log):
+    exits = re.findall(r"Service signaling \(PID \d+\) (.*)", log.text)
+    yield (
+        "kill 0 ends the service itself, both with SIGTERM and with SIGKILL",
+        exits == ["terminated by signal 15", "terminated by signal 9"],
+        f"exits: {', '.join(exits) or 'none'}",
+    )
+    yield restarts_are(log, "signaling", 2)
+    ended = re.findall(r"Service (bystander-\d) \(PID", log.text)
+    yield (
+        "the other services and their workers keep running",
+        not ended,
+        f"ended: {' '.join(ended)}",
+    )
+
+
+def check_slow_cleanup(log):
+    yield outcomes_are(log, "slow", ["1", "hold"])
+    times = [uptime for uptime, _ in log.runs("slow")]
+    end = re.search(r"TEST uptime=([\d.]+) the cleanup can finish", log.text)
+    if len(times) < 2 or not end:
+        return
+    first, second = times[:2]
+    finished = float(end[1])
+    yield (
+        "slow is restarted only after its last process has ended",
+        second >= finished,
+        f"restarted {finished - second:.2f}s before that",
+    )
+    yield (
+        "slow is restarted within 1s of that",
+        second <= finished + 1,
+        f"restarted {second - finished:.2f}s after that",
+    )
+    ticks = [uptime for uptime, _ in log.runs("ticker") if first < uptime < finished]
+    yield (
+        "ticker (RestartSec=300ms) is restarted repeatedly during the cleanup",
+        len(ticks) >= 3,
+        f"{len(ticks)} run(s) during the cleanup",
     )
 
 
@@ -379,6 +439,22 @@ SCENARIOS = {
         "A service is not restarted while any exited process is left",
         lambda log: log.count("TEST the second run finds"),
         check_many_exits,
+    ),
+    "13-process-cleanup": (
+        "Processes that a service leaves behind are gone before anything follows",
+        lambda log: log.count("TEST workers left")
+        and "hold" in log.outcomes("escaping"),
+        check_process_cleanup,
+    ),
+    "14-kill-own-group": (
+        "A service that signals its process group does not reach other services",
+        lambda log: log.count("TEST the last run has started"),
+        check_kill_own_group,
+    ),
+    "15-slow-cleanup": (
+        "A cleanup that takes time delays the restart, but no other service",
+        lambda log: len(log.runs("slow")) > 1 and log.count("the cleanup can finish"),
+        check_slow_cleanup,
     ),
 }
 

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Leaves a process behind whose parent has moved to another process group and does not
+# wait for it. Buginit can kill this process, but not reap it.
+
+# sh needs /dev/null for background processes.
+[ -c /dev/null ] || /bin/busybox mount -t devtmpfs devtmpfs /dev
+{
+    /bin/busybox sleep 86400 &
+    exec /bin/busybox setsid /bin/busybox sleep 86400
+} &
+# The fifth field is the process group.
+while read -r _ _ _ _ group _ < "/proc/$!/stat"; [ "$group" != "$!" ]; do
+    /bin/busybox usleep 10000
+done
+exec /bin/test-service escaping 1 hold

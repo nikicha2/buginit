@@ -3,27 +3,23 @@
 # would then get the PID of one of them, if that PID were already free.
 
 cd /run/test-service
-/bin/busybox mkfifo gate
 while set -- exiting-*.pid; [ "$#" -lt 40 ]; do /bin/busybox usleep 10000; done
 
-# sh needs /dev/null for the background process.
+# As soon as the FIFO exists, trigger fails, which makes Buginit start successor.
+/bin/busybox mkfifo gate
+# This waits until Buginit has opened the FIFO, that is, until it starts successor.
+exec 3> gate
+echo > exit
+# The subshell ends at once, so Buginit has to reap this process as well. sh needs
+# /dev/null for it.
 /bin/busybox mount -t devtmpfs devtmpfs /dev
-{
-    # This waits until Buginit has opened the FIFO, that is, until it starts successor.
-    exec 3> gate
-    echo > exit
-    # The subshell ends at once, so Buginit has to reap this process as well.
-    (/bin/busybox true &)
-    /bin/busybox sleep 1
+(/bin/busybox true &)
+/bin/busybox sleep 1
 
-    read -r pid < exiting-1.pid
-    echo "$((pid - 1))" > /proc/sys/kernel/ns_last_pid && echo "TEST next PID: $pid"
+read -r pid < exiting-1.pid
+echo "$((pid - 1))" > /proc/sys/kernel/ns_last_pid && echo "TEST next PID: $pid"
 
-    # Closing the FIFO lets Buginit continue. This process must not end now: its own
-    # SIGCHLD could make up for one that Buginit has missed.
-    exec 3>&-
-    exec /bin/busybox sleep 86400
-} &
-
-# This makes Buginit start successor.
-exit 1
+# Closing the FIFO lets Buginit continue. This process must not end now: its own
+# SIGCHLD could make up for one that Buginit has missed.
+exec 3>&-
+exec /bin/busybox sleep 86400
