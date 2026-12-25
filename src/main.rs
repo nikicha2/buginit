@@ -1,12 +1,9 @@
 mod config;
-mod event;
 mod event_loop;
 mod process;
 mod startup;
 mod startup_graph;
 mod supervision;
-
-use std::sync::mpsc;
 
 fn keep_pid1_alive() -> ! {
     loop {
@@ -51,12 +48,10 @@ fn main() {
         }
     };
 
-    let (tx, rx) = mpsc::channel();
-
-    let (reaper_handle, reaper_thread) = match process::start_child_reaper(tx.clone()) {
-        Ok(reaper) => reaper,
+    let (wakeups, watcher_handle, watcher_thread) = match process::start_child_watcher() {
+        Ok(watcher) => watcher,
         Err(error) => {
-            eprintln!("Buginit process error: failed to start the child reaper: {error}");
+            eprintln!("Buginit process error: failed to start the child watcher: {error}");
             keep_pid1_alive();
         }
     };
@@ -70,13 +65,11 @@ fn main() {
     let mut registry = coordinator.initialize_registry(&failed_service_names);
     println!("Service states: {:?}", registry.states());
 
-    drop(tx);
+    event_loop::run(wakeups, &coordinator, &mut registry);
 
-    event_loop::run(rx, &coordinator, &mut registry);
-
-    reaper_handle.close();
-    if let Err(error) = reaper_thread.join() {
-        eprintln!("Buginit process error: child reaper thread panicked: {error:?}");
+    watcher_handle.close();
+    if let Err(error) = watcher_thread.join() {
+        eprintln!("Buginit process error: child watcher thread panicked: {error:?}");
     }
 
     keep_pid1_alive();

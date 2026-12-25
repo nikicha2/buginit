@@ -1,0 +1,4 @@
+# The environment file is a FIFO, so Buginit blocks here until block-buginit closes it.
+[Service]
+EnvironmentFile=/run/test-service/gate
+ExecStart=/bin/busybox sleep 86400

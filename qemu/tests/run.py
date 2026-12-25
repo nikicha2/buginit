@@ -5,7 +5,11 @@ Usage: run.py [SCENARIO...]    (a scenario name or a prefix of it, e.g. "05")
 
 Every scenario gets its own virtual machine. It uses the kernel and root
 filesystem of `make run`, with /etc/buginit replaced by the unit files in
-scenarios/<name>/. Run it through `make test-qemu`, which builds Buginit first.
+scenarios/<name>/. Other files there are installed in /bin. Run it through
+`make test-qemu`, which builds Buginit first.
+
+A file NAME@COUNT.service in a scenario is not a Buginit feature. This script turns
+it into the services NAME-1 to NAME-COUNT and replaces %i with their number.
 """
 
 import re
@@ -73,6 +77,10 @@ def limit_exhausted(service):
 
 def spawn_failed(service):
     return rf"failed to spawn service '{service}'"
+
+
+def respawn_failed(service):
+    return rf"failed to restart service '{service}'"
 
 
 def on_failure_started(target, source):
@@ -239,6 +247,67 @@ def check_limit_and_on_failure(log):
     yield outcomes_are(log, "recovery", ["0"])
 
 
+def check_failed_exec(log):
+    # Rust starts these programs through fork and exec, because PATH is set and their
+    # names contain no slash. It then waits for the child itself if exec fails.
+    for name, failed in (("missing", spawn_failed), ("moved", respawn_failed)):
+        reports = [log.count(failed(f"{name}-{i}")) for i in range(1, 41)]
+        yield (
+            f"the failed exec of every {name} service is reported once",
+            reports == [1] * 40,
+            f"reports per service: {reports}",
+        )
+    for i in range(1, 4):
+        yield restarts_are(log, f"busy-{i}", 300)
+
+
+def check_exits_while_blocked(log):
+    pids = dict(re.findall(r"Starting (\S+) with PID (\d+)", log.text))
+    exits = re.findall(r"Service (exiting-\d+) \(PID (\d+)\) exited \D*(\d+)", log.text)
+    expected = [(f"exiting-{i}", pids.get(f"exiting-{i}"), str(i)) for i in range(1, 41)]
+    yield (
+        "the exits of all 40 services are reported once, with their own exit code",
+        sorted(exits) == sorted(expected),
+        f"{len(exits)} exits, missing or wrong: {sorted(set(expected) - set(exits))}",
+    )
+    yield (
+        "the exit of an orphan is handled as well",
+        log.count(r"Orphaned processes reaped: 1\n") == 1,
+        "Buginit did not report it",
+    )
+    yield (
+        "the PID of exiting-1 is requested for successor before the exit is handled",
+        log.count(rf"TEST next PID: {pids.get('exiting-1')}\n") == 1,
+        "block-buginit could not set the next PID",
+    )
+    yield (
+        "successor gets a PID of its own",
+        list(pids.values()).count(pids.get("successor")) == 1,
+        f"successor has PID {pids.get('successor')}",
+    )
+    yield (
+        "successor is not affected by the exits",
+        "successor" in pids and not log.exits("successor"),
+        "successor was never started, or its exit was reported",
+    )
+
+
+def check_many_exits(log):
+    yield restarts_are(log, "crowd", 1)
+    found = re.findall(r"TEST the second run finds (\d+) processes", log.text)
+    yield (
+        "all 300 processes of the first run are reaped before the restart",
+        found == ["0"],
+        f"the second run still finds {' '.join(found)}",
+    )
+    reported = re.findall(r"Orphaned processes reaped: (\d+)", log.text)
+    yield (
+        "they are reported in one message, and later orphans do not get one each",
+        reported == ["300"],
+        f"{len(reported)} messages: {' '.join(reported)}",
+    )
+
+
 # name: (behavior under test, last expected event, checks)
 SCENARIOS = {
     "01-restart-always": (
@@ -295,6 +364,22 @@ SCENARIOS = {
         lambda log: log.count(limit_exhausted("primary")) and log.exits("recovery"),
         check_limit_and_on_failure,
     ),
+    "10-failed-exec": (
+        "A failed exec does not interfere with the reaping of other processes",
+        lambda log: all(log.count(respawn_failed(f"moved-{i}")) for i in range(1, 41))
+        and all(log.count(limit_exhausted(f"busy-{i}")) for i in range(1, 4)),
+        check_failed_exec,
+    ),
+    "11-exits-while-blocked": (
+        "Simultaneous exits are all handled before their PIDs are reused",
+        lambda log: all(log.exits(f"exiting-{i}") for i in range(1, 41)),
+        check_exits_while_blocked,
+    ),
+    "12-many-exits": (
+        "A service is not restarted while any exited process is left",
+        lambda log: log.count("TEST the second run finds"),
+        check_many_exits,
+    ),
 }
 
 
@@ -324,8 +409,16 @@ def pack_scenario(name):
         for directory in ("bin", "dev", "proc", "sys", "etc/buginit", "run/test-service"):
             (root / directory).mkdir(parents=True)
         shutil.copy(TESTS / "test-service", root / "bin")
-        for unit in (TESTS / "scenarios" / name).glob("*.service"):
-            shutil.copy(unit, root / "etc" / "buginit")
+        for file in (TESTS / "scenarios" / name).iterdir():
+            if file.suffix != ".service":
+                shutil.copy(file, root / "bin")
+            elif "@" not in file.stem:
+                shutil.copy(file, root / "etc" / "buginit")
+            else:
+                service, count = file.stem.split("@")
+                for i in range(1, int(count) + 1):
+                    unit = root / "etc" / "buginit" / f"{service}-{i}.service"
+                    unit.write_text(file.read_text().replace("%i", str(i)))
         return pack(root, [path.relative_to(root) for path in sorted(root.rglob("*"))])
 
 

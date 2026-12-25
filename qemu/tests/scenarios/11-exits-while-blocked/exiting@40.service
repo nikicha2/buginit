@@ -1,0 +1,3 @@
+# Exits with its own number when block-buginit says so.
+[Service]
+ExecStart=/bin/sh -c "echo $$ > /run/test-service/exiting-%i.pid; until [ -e /run/test-service/exit ]; do /bin/busybox usleep 10000; done; exit %i"

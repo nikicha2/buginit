@@ -431,6 +431,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_exec_of_a_bare_program_name_with_path_transitions_to_failed() {
+        let mut service = service("worker");
+        service.execution.program = "definitely-not-a-real-program".to_string();
+        service.execution.environment = vec!["PATH=/definitely/not/a/directory".to_string()];
+        let mut registry = initialize_pending_services(std::slice::from_ref(&service));
+
+        let error = start_service(&service, &mut registry).unwrap_err();
+
+        assert_eq!(registry.states()["worker"], ServiceState::Failed);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(registry.pid_to_service.is_empty());
+    }
+
+    #[test]
     fn ready_service_preserves_historical_readiness_after_exit() {
         let mut registry = ServiceRegistry::default();
         let service = service("worker");

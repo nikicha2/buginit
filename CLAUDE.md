@@ -28,8 +28,8 @@ Boot pipeline, wired together in `src/main.rs`:
 
 1. `config/` loads and parses unit files. A bad file is reported and left out, and the rest still load.
 2. `StartupCoordinator::prepare` (`startup/coordinator.rs`) rejects invalid services (missing references, duplicate names) and builds the `startup_graph/`. Only `After`/`Before` create graph edges. Members of an ordering cycle are excluded and marked `Failed`.
-3. `process/reaper.rs` runs a thread that turns `SIGCHLD` into `Event::ChildExited` on an mpsc channel. It calls `waitpid(-1)`, so it reaps every child, including adopted orphans.
-4. `event_loop.rs` owns everything else on the main thread. Each iteration drains events, runs due restarts, fires `OnFailure` for newly failed services, then calls `start_next_eligible` to advance startup by one step. Startup is therefore incremental and interleaved with child exits.
+3. `process/reaper.rs` runs a thread that only wakes the event loop on `SIGCHLD`. Only the main thread may start and reap children: `Command::spawn` waits for its own child if `exec` fails, and panics if another thread has already reaped it. The event loop reaps every child, including adopted orphans, with `reap_child`. That records the exit in the registry while the child is still a zombie, so its PID cannot be reused before that.
+4. `event_loop.rs` owns everything else on the main thread. Each iteration reaps all exited children, handles their exits, runs due restarts, fires `OnFailure` for newly failed services, then calls `start_next_eligible` to advance startup by one step. Startup is therefore incremental and interleaved with child exits. Before every service start it reaps again, so nothing is started while an exited child is left. Orphans are only counted, and the number is reported at most once a minute.
 
 `ServiceRegistry` (`process/starter/mod.rs`) is the single store of runtime state: service states, PID-to-name mapping, restart counts, scheduled restarts and pending failure transitions.
 

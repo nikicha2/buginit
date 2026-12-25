@@ -1,0 +1,33 @@
+#!/bin/sh
+# The first run starts 300 processes, which exit before it does. They remain zombies,
+# because sleep replaces this shell and does not wait for them. When it ends, Buginit
+# adopts all of them together. The second run looks for them, like a service that checks
+# its PID files.
+
+cd /run/test-service
+if [ ! -e pids ]; then
+    # sh needs /dev/null for background processes.
+    /bin/busybox mount -t devtmpfs devtmpfs /dev
+    i=0
+    while [ "$i" -lt 300 ]; do
+        # They must outlive this loop, because sh waits for those that exit earlier.
+        /bin/busybox sleep 2 &
+        echo "$!"
+        i=$((i + 1))
+    done > pids
+    exec /bin/busybox sleep 4
+fi
+
+found=0
+while read -r pid; do
+    kill -0 "$pid" 2> /dev/null && found=$((found + 1))
+done < pids
+
+# Each of these subshells ends at once and leaves one more orphan behind. The pauses also
+# let Buginit write its own messages first.
+for _ in 1 2 3 4 5; do
+    (/bin/busybox true &)
+    /bin/busybox usleep 200000
+done
+echo "TEST the second run finds $found processes of the first one"
+exec /bin/busybox sleep 86400
