@@ -9,14 +9,17 @@ cd /run/test-service
 if [ ! -e pids ]; then
     # sh needs /dev/null for background processes.
     /bin/busybox mount -t devtmpfs devtmpfs /dev
+    # They must outlive this loop, because sh waits for those that exit earlier. So they read
+    # from a pipe, which only ends when sleep has replaced this shell.
+    /bin/busybox mkfifo pipe
+    exec 3<> pipe 4< pipe
     i=0
     while [ "$i" -lt 300 ]; do
-        # They must outlive this loop, because sh waits for those that exit earlier.
-        /bin/busybox setsid /bin/busybox sleep 2 &
+        /bin/busybox setsid /bin/busybox cat <&4 3>&- &
         echo "$!"
         i=$((i + 1))
     done > pids
-    exec /bin/busybox sleep 4
+    exec /bin/busybox sleep 4 3>&-
 fi
 
 found=0

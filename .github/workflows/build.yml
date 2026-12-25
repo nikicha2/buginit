@@ -18,8 +18,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Run tests
         run: cargo test --all-targets
+
+  qemu:
+    name: QEMU Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 cpio gzip musl-tools
+
+      - name: Install Rust target
+        run: rustup target add x86_64-unknown-linux-musl
+
+      # The virtual machines use the kernel of the runner, which only root can read.
+      - name: Copy kernel
+        run: sudo install -m 644 "/boot/vmlinuz-$(uname -r)" qemu/vmlinuz
+
+      - name: Build Buginit and initramfs
+        run: make initramfs
+
+      # GitHub-hosted runners do not reliably provide KVM.
+      - name: Run QEMU integration tests
+        run: make test-qemu QEMU_ACCEL=tcg
+
+      # A job that exceeds its timeout counts as cancelled.
+      - name: Upload console logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-test-logs
+          path: target/qemu-tests/
 
   build:
     name: Build
@@ -58,7 +100,7 @@ jobs:
   release:
     name: Publish Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, qemu]
     runs-on: ubuntu-latest
     permissions:
       contents: write

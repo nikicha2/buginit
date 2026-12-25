@@ -22,6 +22,7 @@ run: initramfs
 		-serial stdio 
 
 # Run the supervision scenarios, or only some: make test-qemu SCENARIO="05 09"
+# Without KVM: make test-qemu QEMU_ACCEL=tcg
 test-qemu: install
 	python3 qemu/tests/run.py $(SCENARIO)
 

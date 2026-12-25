@@ -7,7 +7,7 @@ Buginit is a Linux init system (PID 1) written in Rust that reads systemd-like `
 ## Commands
 
 ```bash
-cargo test --all-targets                      # all tests (what CI runs)
+cargo test --all-targets                      # all tests
 cargo test restart_limit                      # tests matching a substring
 cargo test config::loader::tests::ignores_symlinks -- --exact   # one test
 cargo clippy --all-targets
@@ -16,11 +16,12 @@ cargo fmt --check
 make build       # static release build for x86_64-unknown-linux-musl
 make initramfs   # build, copy into qemu/rootfs, pack the initramfs (uses sudo)
 make run         # initramfs + boot in QEMU (exit: Ctrl+A, then X)
+make test-qemu   # boot all scenarios in qemu/tests/ (without KVM: QEMU_ACCEL=tcg)
 ```
 
 This is a binary-only crate, so there is no `--lib` target. `make run` needs KVM access and a host kernel copied to `qemu/vmlinuz`; see `README.md` for setup. The services booted in QEMU are in `qemu/rootfs/etc/buginit/`.
 
-Pushes to `main` publish a GitHub release (`.github/workflows/build.yml`).
+For pull requests to `main` and pushes to it, CI (`.github/workflows/build.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, all tests and, in a separate job without KVM, all QEMU scenarios. Pushes to `main` also publish a GitHub release.
 
 ## Architecture
 

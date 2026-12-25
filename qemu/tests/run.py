@@ -16,6 +16,7 @@ it into the services NAME-1 to NAME-COUNT and replaces %i with their number.
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,8 +29,14 @@ ROOTFS = QEMU / "rootfs"
 KERNEL = QEMU / "vmlinuz"
 LOGS = QEMU.parent / "target" / "qemu-tests"
 
+# "tcg" is software emulation. It also works without KVM, but is several times slower.
+ACCEL = os.environ.get("QEMU_ACCEL", "kvm")
+if ACCEL == "tcg":
+    # With one thread per virtual CPU, the kernel occasionally hangs while it boots.
+    # See also https://gitlab.com/qemu-project/qemu/-/issues/4669.
+    ACCEL = "tcg,thread=single"
 # Longest wait for a scenario's last expected event.
-TIMEOUT = 30
+TIMEOUT = 30 if ACCEL == "kvm" else 120
 # How long to keep watching afterwards for things that must not happen. Without
 # RestartSec, an unwanted restart would follow within milliseconds.
 SETTLE = 2
@@ -627,7 +634,7 @@ def boot(rootfs, name, finished):
         initramfs.write(rootfs + pack_scenario(name))
         initramfs.flush()
         qemu = subprocess.Popen(
-            ["qemu-system-x86_64", "-enable-kvm", "-m", "1024", "-smp", "2"]
+            ["qemu-system-x86_64", "-accel", ACCEL, "-m", "1024", "-smp", "2"]
             + ["-kernel", KERNEL, "-initrd", initramfs.name]
             # Keep kernel messages out of the log, except for a panic, which
             # then ends QEMU because of -no-reboot.
@@ -692,6 +699,9 @@ def main():
     for path in (KERNEL, ROOTFS / "bin" / "buginit"):
         if not path.exists():
             sys.exit(f"Error: {path} not found, see README.md")
+
+    # Without this, SIGTERM would end only this script and leave QEMU running.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("Terminated"))
 
     LOGS.mkdir(parents=True, exist_ok=True)
     rootfs = pack_rootfs()

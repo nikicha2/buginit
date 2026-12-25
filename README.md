@@ -90,6 +90,9 @@ Run the automated scenarios for `Restart`, `RestartSec`, `RestartLimit`, `StartL
 ```bash
 make test-qemu                    # all scenarios
 make test-qemu SCENARIO="05 09"   # only some, by name prefix
+make test-qemu QEMU_ACCEL=tcg     # without KVM, several times slower
 ```
 
 This needs Python 3 in addition to the dependencies above, but no `sudo`. Every scenario boots its own virtual machine with the unit files from `qemu/tests/scenarios/<name>/` in place of `/etc/buginit/`. The expectations are defined in `qemu/tests/run.py`, and the console logs are written to `target/qemu-tests/`.
+
+GitHub Actions runs all scenarios without KVM for every pull request to `main` and every push to it. If one fails, the console logs are attached to the workflow run as `qemu-test-logs`.
