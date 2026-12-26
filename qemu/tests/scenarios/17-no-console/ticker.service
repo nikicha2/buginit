@@ -1,0 +1,5 @@
+[Service]
+ExecStart=/bin/ticker
+Restart=on-failure
+RestartSec=50ms
+RestartLimit=20

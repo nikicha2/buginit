@@ -1,0 +1,7 @@
+# Whenever RestartSec is over, the previous start no longer counts.
+[Service]
+ExecStart=/bin/test-service paced 0 0 0 hold
+Restart=always
+RestartSec=1s
+StartLimitInterval=1s
+StartLimitBurst=1

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Looks for workers when "failing" has become Failed.
+
+failing=$(/bin/count-workers failing)
+# By then, the last run of the other services has started its workers.
+/bin/busybox sleep 1
+once=$(/bin/count-workers once)
+succeeding=$(/bin/count-workers succeeding)
+echo "TEST workers left: failing $failing, once $once, succeeding $succeeding"
+exec /bin/busybox sleep 86400

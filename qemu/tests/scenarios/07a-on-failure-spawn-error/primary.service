@@ -1,0 +1,5 @@
+[Unit]
+OnFailure=recovery
+
+[Service]
+ExecStart=/bin/does-not-exist

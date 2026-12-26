@@ -1,0 +1,7 @@
+#!/bin/sh
+# Starts Buginit like a kernel that has no usable console: with closed standard streams.
+# /dev/null is missing too, as in an empty /dev. The Rust runtime alone would abort then.
+
+/bin/busybox mount -t proc proc /proc
+/bin/busybox rm -f /dev/console /dev/null
+exec /bin/buginit <&- >&- 2>&-

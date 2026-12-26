@@ -1,0 +1,6 @@
+# Only the first run finds "sh". It changes the PATH for the next one.
+[Service]
+Environment=PATH=/bin
+EnvironmentFile=-/run/test-service/moved-%i.env
+ExecStart=sh -c "echo PATH=/nowhere > /run/test-service/moved-%i.env; exit 1"
+Restart=on-failure

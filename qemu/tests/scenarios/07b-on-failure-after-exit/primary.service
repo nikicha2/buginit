@@ -1,0 +1,7 @@
+[Unit]
+OnFailure=recovery
+
+[Service]
+ExecStart=/bin/test-service primary 1
+Restart=on-failure
+RestartLimit=1

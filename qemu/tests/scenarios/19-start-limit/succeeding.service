@@ -1,0 +1,10 @@
+# RestartLimit would never end this loop, because every run is successful.
+[Unit]
+OnFailure=recovery
+
+[Service]
+ExecStart=/bin/test-service succeeding 0
+Restart=always
+RestartLimit=1
+StartLimitInterval=1min
+StartLimitBurst=5

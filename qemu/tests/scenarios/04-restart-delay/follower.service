@@ -1,0 +1,6 @@
+# Still has to be started when "delayed" is already waiting for its restart.
+[Unit]
+After=delayed
+
+[Service]
+ExecStart=/bin/test-service follower 0

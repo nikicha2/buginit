@@ -1,0 +1,10 @@
+#!/bin/sh
+# worker FILE [parent]: a process that only SIGKILL ends. It adds its PID to FILE. With
+# "parent", it also starts another worker.
+
+trap '' TERM HUP
+echo "$$" >> "$1"
+if [ "$2" = parent ]; then
+    /bin/worker "$1" &
+fi
+while :; do /bin/busybox usleep 20000; done

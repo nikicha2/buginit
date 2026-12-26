@@ -1,0 +1,6 @@
+# Becomes Failed at once. Its interval ends before the scenario does.
+[Service]
+ExecStart=/bin/test-service rapid 1
+Restart=on-failure
+StartLimitInterval=3s
+StartLimitBurst=2

@@ -1,0 +1,5 @@
+# Its own restarts show that the event loop keeps working during the delay.
+[Service]
+ExecStart=/bin/test-service ticker 0
+Restart=always
+RestartSec=300ms

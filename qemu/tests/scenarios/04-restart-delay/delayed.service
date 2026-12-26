@@ -1,0 +1,4 @@
+[Service]
+ExecStart=/bin/test-service delayed 1 hold
+Restart=on-failure
+RestartSec=2s

@@ -1,0 +1,7 @@
+# These exits keep the reaping busy while exec fails for the other services. That is
+# when a thread that reaps children would take one that Command::spawn waits for.
+# The restarts are limited because endless console output can block a virtual CPU.
+[Service]
+ExecStart=/bin/busybox false
+Restart=always
+RestartLimit=300

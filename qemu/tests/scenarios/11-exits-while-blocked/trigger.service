@@ -1,0 +1,7 @@
+[Unit]
+OnFailure=successor
+
+[Service]
+ExecStart=/bin/sh -c "until [ -p /run/test-service/gate ]; do /bin/busybox usleep 10000; done; exit 1"
+Restart=on-failure
+RestartLimit=0

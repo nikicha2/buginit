@@ -82,3 +82,19 @@ The `make run` command automatically builds the init process and initramfs befor
 To exit QEMU, press `Ctrl+A`, then `X`.
 
 **Note:** KVM must also be accessible to your current user. On some distributions, you may need to add your user to the `kvm` group and log in again for the changes to take effect.
+
+### Supervision Tests
+
+Run the automated scenarios for `Restart`, `RestartSec`, `RestartLimit`, `StartLimitInterval`, `StartLimitBurst`, `OnFailure`, the reaping of child processes, the cleanup of what a service leaves behind, and a console that is stopped or missing:
+
+```bash
+make test-qemu                    # all scenarios
+make test-qemu SCENARIO="05 09"   # only some, by name prefix
+make test-qemu QEMU_ACCEL=tcg     # without KVM, several times slower
+```
+
+This needs Python 3 in addition to the dependencies above, but no `sudo`. Every scenario boots its own virtual machine with the unit files from `qemu/tests/scenarios/<name>/` in place of `/etc/buginit/`. The expectations are defined in `qemu/tests/run.py`, and the console logs are written to `target/qemu-tests/`.
+
+By default, the virtual machines use KVM. With `QEMU_ACCEL=tcg`, QEMU emulates the CPU in software instead. The scenarios and their expectations are the same, only the time limits are longer.
+
+For every pull request to `main` and every push to it, GitHub Actions runs all scenarios with `QEMU_ACCEL=tcg` in a job of their own. If it fails, the console logs are attached to the workflow run as `qemu-test-logs`. Another job runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and the unit tests with `cargo test --all-targets`. A push to `main` publishes a release only if all jobs have passed.

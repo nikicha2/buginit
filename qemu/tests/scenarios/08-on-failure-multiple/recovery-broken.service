@@ -1,0 +1,5 @@
+[Unit]
+After=primary
+
+[Service]
+ExecStart=/bin/does-not-exist-either
