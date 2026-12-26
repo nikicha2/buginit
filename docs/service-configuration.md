@@ -115,14 +115,14 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 - **Purpose:** Names services that are started when this service reaches its final `Failed` state.
 - **Format:** One or more whitespace-separated service names.
 - **Default:** No failure actions.
-- **Validation:** The value cannot be empty. Names must be unique within `OnFailure`, and a service cannot list itself. The parser does not verify that a referenced service exists. A missing target is reported when the failure occurs and does not affect this service or the other targets.
+- **Validation:** The value cannot be empty. Names must be unique within `OnFailure`, and a service cannot list itself. The parser does not verify that a referenced service exists. A missing target does not affect this service or the other targets. It is reported when the failure occurs, but not if this service is rejected before startup because its `Requires`, `After` or `Before` names a missing service.
 - **Implementation status:** **Implemented.**
 
   **When targets are started:**
 
   Targets are started once, when the service becomes `Failed`, not after every unsuccessful process exit. A service becomes `Failed` when:
 
-  - its process cannot be spawned, either at the initial start or during an automatic restart. A failed spawn is not retried, whatever `Restart` and `RestartLimit` say;
+  - its process cannot be spawned, either at the initial start or during an automatic restart, for example because the executable or a required `EnvironmentFile` is missing. A failed spawn is not retried, whatever `Restart` and `RestartLimit` say;
   - its process exits unsuccessfully after `RestartLimit` has been used up;
   - a restart is due, even after a successful exit, but the [start limit](#service-startlimitinterval-and-startlimitburst) does not allow another start; or
   - startup rejects it, for example because a required service did not reach `Ready`, a `Requires`, `After` or `Before` reference is missing, it is part of an ordering cycle, or it uses `Type=notify`.
@@ -140,7 +140,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   **Interaction with normal startup:**
 
   - A service named in `OnFailure` is not started during normal boot. It waits until at least one service naming it is `Failed`. Two services that are only named in each other's `OnFailure` therefore never start.
-  - It does start during normal boot if an active service pulls it in through `Requires` or `Wants`. A service that is itself still waiting for a failure does not pull anything in.
+  - It does start during normal boot if an active service pulls it in through `Requires` or `Wants`. A service does not pull anything in while it is itself waiting for a failure, or if it is rejected before startup because of a missing reference or an ordering cycle.
   - `After` and `Before` only order services and do not activate a waiting target. A target may use `After` to name the service it handles, but this is not what starts it.
   - The target's own `Requires`, `Wants` and ordering are respected when it is started. If a service it requires never reached `Ready`, the target becomes `Failed` as well.
   - A target that has already been started is not started again, even if its process has since exited.
@@ -306,9 +306,11 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
   - `m`, `min`, `minutes`: minutes
   - `h`, `hours`: hours
 
+  Units are case-insensitive. Only one number with one unit is allowed, so `1min 30s` is rejected.
+
   Examples: `5`, `5s`, `250ms`, `1.5min`, `2h`.
 
-- **Default:** The service is restarted immediately. `RestartSec=0` has the same effect. Set a delay or a [start limit](#service-startlimitinterval-and-startlimitburst) if the service may exit right after its start. Otherwise it can be restarted more than a thousand times per second, which takes a lot of CPU time and can use up the memory of the whole system, so that the kernel panics. If this causes more messages than the console can print, Buginit drops the oldest waiting ones and prints how many are lost.
+- **Default:** The service is restarted immediately. `RestartSec=0` has the same effect. Set a delay or a [start limit](#service-startlimitinterval-and-startlimitburst) if the service may exit right after its start. Otherwise it can be restarted more than a thousand times per second, which takes a lot of CPU time and can use up the memory of the whole system, so that the kernel panics. It can also cause more [messages](#console-messages) than the console can print, so that some are lost.
 - **Validation:** Negative, empty, non-numeric, infinite/non-finite, and unknown-unit values are rejected, as are values too large for a restart time to be calculated (about 292 billion years). It may be specified only once and requires `Restart=always` or `Restart=on-failure`.
 - **Implementation status:** **Implemented.** The delay starts when Buginit handles the process exit, after the [process cleanup](#process-cleanup), and is the same for every restart. It does not apply to the initial start. The service is `Restarting` during the delay. The delay does not block Buginit: other services keep starting, exiting and restarting, including services ordered `After` the delayed one.
 
@@ -371,7 +373,7 @@ The `[Unit]` section is optional. Unknown sections or attributes, malformed decl
 
 ## Process cleanup
 
-The process started from `ExecStart` is the main process of the service. When it exits, successfully or not, Buginit kills everything that is left in the process group of the service. This also applies to services without `Restart`, and approximates systemd's default `KillMode=control-group`:
+The process started from `ExecStart` is the main process of the service. When it exits, successfully or not, Buginit kills everything that is left in the process group of the service. This also applies to services without `Restart`, cannot be configured, and approximates systemd's default `KillMode=control-group`:
 
 - Every run of a service gets its own session and process group. The processes it starts belong to the same group, unless they leave it. A service that signals its whole group, for example with `kill 0`, does not reach other services.
 - Buginit sends `SIGKILL` to the group. Processes cannot catch this signal, so they have no chance to finish their work. If they need one, the main process has to stop them and wait for them before it exits.
@@ -385,6 +387,18 @@ The session has two more effects:
 
 - If a service opens a terminal such as `/dev/ttyS0` for reading, this usually becomes the controlling terminal of its session. When the main process exits, the kernel hangs up the terminal, and other services that have it open get errors until they open it again. This does not affect `/dev/console`.
 - If the kernel groups processes by session for scheduling (`/proc/sys/kernel/sched_autogroup_enabled` is `1`), `nice` in `ExecStart` has no effect on how the CPU is shared with other services.
+
+## Console messages
+
+Buginit prints on the console when services start, exit or fail, and why. Services write to the console themselves, so the following applies only to the messages of Buginit:
+
+- Buginit never waits for the console. If the console is slow or stopped, for example with `Ctrl+S`, services are still started, restarted and cleaned up. A service that writes to a stopped console can be blocked by it, however.
+- Messages that cannot be printed yet are kept, at least the newest 4096. If older ones have to be dropped, `Buginit console error: messages lost: N` is printed in their place.
+- If the console cannot be opened or written to, Buginit keeps trying until it can print the message.
+- If the kernel starts Buginit without a usable console, services run as usual. The messages are printed once `/dev/console` is available. However, if `/dev/null` already exists when Buginit starts, the messages go there and never appear.
+- If the system has no resources left to start the part of Buginit that prints messages, `Buginit console error: no messages will follow` is printed with the reason, if the console accepts it at once. Services run as usual, but without any messages.
+
+The message `Orphaned processes reaped: N` counts ended processes that Buginit has reaped, that is, removed from the process table, although they were not the main process of a service. Their own parent has ended before them. This includes processes killed in the [process cleanup](#process-cleanup). It is printed at most once a minute.
 
 ## Runtime configuration example
 
